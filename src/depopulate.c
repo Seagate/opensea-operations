@@ -33,13 +33,478 @@
 
 static bool is_Possible_Invalid_Depop_Time_Value(uint64_t depopTime)
 {
-    // according to the ACS4/SBC4 spec, valid depop times are 0x00000001 to 0xFFFFFFFE
-    // 0 means "time not reported" and 0xFFFFFFFF means "depopulation not supported"
+    // valid depop times are 0x0000000000000001 to 0x7FFFFFFFFFFFFFFF
+    // 0 means "time not reported"
+    // Note: ATA allows up to 62 bits to represent depopulation time. SCSI allows 32 bits.
+    // It is possible that a translated ATA device will set UINT32_MAX to indicate a depop time longer
+    // than is reportable under SCSI, so the UINT32_MAX time is more of a "Longer than can be represented"
     if (depopTime == UINT64_MAX || depopTime == UINT32_MAX || depopTime == 0 || depopTime == UINT16_MAX)
     {
         return true;
     }
     return false;
+}
+
+M_PARAM_RO(1)
+M_PARAM_WO(2)
+static eReturnValues get_SCSI_Depop_Time(const tDevice* M_NONNULL device, uint64_t* M_NONNULL depopulationTime)
+{
+    eReturnValues ret = SUCCESS;
+    uint64_t scsiDepopTime = 0; //local copy will ALWAYS get set to a value!
+    DECLARE_ZERO_INIT_ARRAY(uint8_t, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN);
+    if (depopulationTime != M_NULLPTR)
+    {
+        *depopulationTime = UINT64_MAX;
+    }
+    if (SUCCESS == scsi_Inquiry(device, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN,
+                                BLOCK_DEVICE_CHARACTERISTICS, true, false))
+    {
+        scsiDepopTime = M_BytesTo4ByteValue(blockDeviceCharacteristics[12], blockDeviceCharacteristics[13],
+                                                blockDeviceCharacteristics[14], blockDeviceCharacteristics[15]);
+        if (scsiDepopTime > 0)
+        {
+            if (depopulationTime != M_NULLPTR)
+            {
+                *depopulationTime = scsiDepopTime;
+            }
+        }
+        else
+        {
+            ret = NOT_SUPPORTED;
+        }
+    }
+    else
+    {
+        ret = FAILURE;
+    }
+    return ret;
+}
+
+enum { ATA_DEPOP_FEATURES_VERSION = 1 };
+
+typedef struct
+{
+    size_t version; //!< set to ATA_DEPOP_FEATURES_VERSION
+    size_t size; //!< set to sizeof(tATA_Depop_Features)
+    bool valid; //!< indicates if all the following data is valid or not (Did the drive answer?)
+    bool removeElementAndTruncateSupported;//!< The Remove Element and Truncate command is supported
+    bool getPhysicalElementStatusSupported;//!< The Get Physical Element Status command is supported
+    bool repopulateElementsSupported;//!< The Repopulate Elements command is supported
+    bool removeElementAndModifyZonesSupported;//!< The Remove Element and Modify Zones command is supported
+    bool reserved6;//!< Reserved for future use
+    bool reserved7;//!< Reserved for future use
+    bool reserved8;//!< Reserved for future use
+    uint64_t depopulationTime;//!< The depopulation time reported by the drive. If UINT64_MAX, then a time was not reported, but the feature is supported.
+} tATA_Depop_Features;
+
+M_PARAM_RO(1)
+static M_INLINE bool validate_ATA_Depop_Features_Input(tATA_Depop_Features* M_NONNULL depopFeatures)
+{
+    bool valid = false;
+    if (depopFeatures != M_NULLPTR)
+    {
+        // Note: If future updates are made, need to allow backwards compatibility with down-revision versions of the structure.
+        // Forward compatibility requires at least same offsets and sizes for existing fields.
+        // Since this is internal at this time, not worrying about this. - TJE
+        valid = M_ToBool(depopFeatures->version == ATA_DEPOP_FEATURES_VERSION && depopFeatures->size == sizeof(tATA_Depop_Features));
+    }
+    return valid;
+}
+
+M_PARAM_WO(1)
+static M_INLINE void initialize_ATA_Depop_Features_Output(tATA_Depop_Features* M_NONNULL depopFeatures)
+{
+    if (depopFeatures != M_NULLPTR)
+    {
+        depopFeatures->valid = false;
+        depopFeatures->removeElementAndTruncateSupported = false;
+        depopFeatures->getPhysicalElementStatusSupported = false;
+        depopFeatures->repopulateElementsSupported = false;
+        depopFeatures->removeElementAndModifyZonesSupported = false;
+        depopFeatures->reserved6 = false;
+        depopFeatures->reserved7 = false;
+        depopFeatures->reserved8 = false;
+        depopFeatures->depopulationTime = 0;
+    }
+}
+
+M_PARAM_RO(1)
+M_PARAM_RW(2)
+static eReturnValues get_ATA_Depop_Features(const tDevice * M_NONNULL device, tATA_Depop_Features* M_NONNULL depopFeatures)
+{
+    eReturnValues ret = SUCCESS;
+    if (!depopFeatures)
+    {
+        ret = BAD_PARAMETER;
+    }
+    else if (validate_ATA_Depop_Features_Input(depopFeatures))
+    {
+        // support is listed in the ID Data log, supported capabilities page
+        DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, ATA_LOG_PAGE_LEN_BYTES);
+        initialize_ATA_Depop_Features_Output(depopFeatures);
+        if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
+                                                 ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES, supportedCapabilities,
+                                                 ATA_LOG_PAGE_LEN_BYTES, 0))
+        {
+            uint64_t supportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
+                supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
+                supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
+            if (supportedCapabilitiesQWord0 & BIT63 && get_8bit_range_uint64(supportedCapabilitiesQWord0, 23, 16) ==
+                                                           0x03) // make sure required bits/fields are there...checking
+                                                                 // for bit63 to be 1 and page number to be 3
+            {
+                depopFeatures->valid = true;
+                uint64_t supportedCapabilitiesQWord18 = M_BytesTo8ByteValue(
+                    supportedCapabilities[159], supportedCapabilities[158], supportedCapabilities[157],
+                    supportedCapabilities[156], supportedCapabilities[155], supportedCapabilities[154],
+                    supportedCapabilities[153], supportedCapabilities[152]);
+                if (supportedCapabilitiesQWord18 & BIT63) // making sure this is set for "validity"
+                {
+                    if (supportedCapabilitiesQWord18 & BIT0)
+                    {
+                        depopFeatures->removeElementAndTruncateSupported = true;
+                    }
+                    if (supportedCapabilitiesQWord18 & BIT1)
+                    {
+                        depopFeatures->getPhysicalElementStatusSupported = true;
+                    }
+                    if (supportedCapabilitiesQWord18 & BIT2)
+                    {
+                        depopFeatures->repopulateElementsSupported = true;
+                    }
+                }
+                // get depopulation execution time
+                uint64_t supportedCapabilitiesQWord19 = M_BytesTo8ByteValue(
+                    supportedCapabilities[167], supportedCapabilities[166], supportedCapabilities[165],
+                    supportedCapabilities[164], supportedCapabilities[163], supportedCapabilities[162],
+                    supportedCapabilities[161], supportedCapabilities[160]);
+                if (supportedCapabilitiesQWord19 & BIT63) // check for validity
+                {
+                    depopFeatures->depopulationTime = supportedCapabilitiesQWord19 & UINT64_C(0x7FFFFFFFFFFFFFFF);
+                }
+                else
+                {
+                    depopFeatures->depopulationTime =
+                        UINT64_MAX; // so we can set the timeout on the command or say "time not reported"
+                }
+            }
+            if (get_Device_Zoned_Type(device) == ZONED_TYPE_HOST_MANAGED || get_Device_Zoned_Type(device) == ZONED_TYPE_HOST_AWARE)
+            {
+                explicit_zeroes(supportedCapabilities, SIZE_OF_STACK_ARRAY(supportedCapabilities));
+                if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
+                                                        ATA_ID_DATA_LOG_ZONED_DEVICE_INFORMATION, supportedCapabilities,
+                                                        ATA_LOG_PAGE_LEN_BYTES, 0))
+                {
+                    uint64_t zsupportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
+                        supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
+                        supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
+                    if (zsupportedCapabilitiesQWord0 & BIT63 &&
+                        get_8bit_range_uint64(zsupportedCapabilitiesQWord0, 23, 16) ==
+                            ATA_ID_DATA_LOG_ZONED_DEVICE_INFORMATION) // make sure required bits/fields are there...checking for
+                                                                    // bit63 to be 1 and page number to be 9
+                    {
+                        uint64_t zsupportedCapabilitiesQWord1 =
+                            M_BytesTo8ByteValue(supportedCapabilities[15], supportedCapabilities[14], supportedCapabilities[13],
+                                                supportedCapabilities[12], supportedCapabilities[11], supportedCapabilities[10],
+                                                supportedCapabilities[9], supportedCapabilities[8]);
+                        if (zsupportedCapabilitiesQWord1 & BIT63) // making sure this is set for "validity"
+                        {
+                            if (zsupportedCapabilitiesQWord1 & BIT1)
+                            {
+                                depopFeatures->valid = true;
+                                depopFeatures->removeElementAndModifyZonesSupported = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            // valid to false here
+            depopFeatures->valid = false;
+            ret = NOT_SUPPORTED;
+        }
+    }
+    return ret;
+}
+
+enum { SCSI_DEPOP_FEATURES_VERSION = 1 };
+
+typedef struct
+{
+    size_t version; //!< set to SCSI_DEPOP_FEATURES_VERSION
+    size_t size; //!< set to sizeof(tSCSI_Depop_Features)
+    bool valid; //!< indicates if all the following data is valid or not (Did the drive answer any of our requests?)
+    bool cmdSupportValid; //!< indicates if the command support information is valid (eSCSICmdSupport types). In some states, the drive may not respond with any data telling us which commands are supported.
+    bool depopulationTimeValid; //!< indicates if the depopulation time information is valid. In some states, the drive may not report a depopulation time.
+    bool reserved4; //!< reserved for future use
+    eSCSICmdSupport removeElementAndTruncateSupported;//!< The Remove Element and Truncate command is supported
+    eSCSICmdSupport getPhysicalElementStatusSupported;//!< The Get Physical Element Status command is supported
+    eSCSICmdSupport repopulateElementsSupported;//!< The Repopulate Elements command is supported
+    eSCSICmdSupport removeElementAndModifyZonesSupported;//!< The Remove Element and Modify Zones command is supported
+    uint64_t depopulationTime;//!< The depopulation time reported by the drive. If UINT64_MAX, then a time was not reported, but the feature is supported.
+} tSCSI_Depop_Features;
+
+M_PARAM_RO(1)
+static M_INLINE bool validate_SCSI_Depop_Features_Input(tSCSI_Depop_Features* M_NONNULL depopFeatures)
+{
+    bool valid = false;
+    if (depopFeatures != M_NULLPTR)
+    {
+        // Note: If future updates are made, need to allow backwards compatibility with down-revision versions of the structure.
+        // Forward compatibility requires at least same offsets and sizes for existing fields.
+        // Since this is internal at this time, not worrying about this. - TJE
+        valid = M_ToBool(depopFeatures->version == SCSI_DEPOP_FEATURES_VERSION && depopFeatures->size == sizeof(tSCSI_Depop_Features));
+    }
+    return valid;
+}
+
+M_PARAM_WO(1)
+static M_INLINE void initialize_SCSI_Depop_Features_Output(tSCSI_Depop_Features* M_NONNULL depopFeatures)
+{
+    if (depopFeatures != M_NULLPTR)
+    {
+        depopFeatures->valid = false;
+        depopFeatures->removeElementAndTruncateSupported = SCSI_CMD_SUPPORT_UNKNOWN;
+        depopFeatures->getPhysicalElementStatusSupported = SCSI_CMD_SUPPORT_UNKNOWN;
+        depopFeatures->repopulateElementsSupported = SCSI_CMD_SUPPORT_UNKNOWN;
+        depopFeatures->removeElementAndModifyZonesSupported = SCSI_CMD_SUPPORT_UNKNOWN;
+        depopFeatures->depopulationTime = 0;
+    }
+}
+
+M_PARAM_RO(1)
+M_PARAM_RW(2)
+static eReturnValues get_SCSI_Depop_Command_Support_All(const tDevice * M_NONNULL device, tSCSI_Depop_Features* M_NONNULL depopFeatures)
+{
+    eReturnValues ret = SUCCESS;
+    if (depopFeatures == M_NULLPTR)
+    {
+        ret = BAD_PARAMETER;
+    }
+    else
+    {
+        uint32_t datalen = 4096;
+        uint8_t* reportAllOps = safe_calloc_aligned(datalen, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device));
+        if (reportAllOps == M_NULLPTR)
+        {
+            return MEMORY_FAILURE;
+        }
+        ret = scsi_Report_Supported_Operation_Codes(device, false, REPORT_ALL, 0, 0, datalen, reportAllOps);
+        if (ret == SUCCESS)
+        {
+            // go through the report and find the depop related ops/service actions
+            uint32_t dataLength = bytes_To_Uint32(reportAllOps[0], reportAllOps[1], reportAllOps[2], reportAllOps[3]);
+            if (dataLength >= UINT32_C(0xFFFFFFFC))
+            {
+                // This should not ever happen!
+                // but guard against this case just in case something provides this response
+                safe_free_aligned(&reportAllOps);
+                return FAILURE;
+            }
+            if ((dataLength + 4) > datalen)
+            {
+                //realloc and reread
+                uint8_t* newReportAllOps = safe_calloc_aligned(dataLength + 4, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device));
+                if (newReportAllOps != M_NULLPTR)
+                {
+                    safe_free_aligned(&reportAllOps);
+                    reportAllOps = newReportAllOps;
+                    datalen = dataLength + 4;
+                    ret = scsi_Report_Supported_Operation_Codes(device, false, REPORT_ALL, 0, 0, datalen, reportAllOps);
+                    if (ret != SUCCESS)
+                    {
+                        safe_free_aligned(&reportAllOps);
+                        return ret;
+                    }
+                    dataLength = bytes_To_Uint32(reportAllOps[0], reportAllOps[1], reportAllOps[2], reportAllOps[3]);
+                    if (dataLength >= UINT32_C(0xFFFFFFFC) || (dataLength + 4) > datalen)
+                    {
+                        // Rerequest should have gotten all of the original data we needed...it should not have gotten larger
+                        // This will not try again and will exit with a failure instead.
+                        safe_free_aligned(&reportAllOps);
+                        return FAILURE;
+                    }
+                }
+                else
+                {
+                    safe_free_aligned(&reportAllOps);
+                    return MEMORY_FAILURE;
+                }
+            }
+            uint32_t offset = 4;
+            uint32_t responseEnd = dataLength + 4;
+            bool truncated = false;
+
+            while (offset < responseEnd)
+            {
+                /* Ensure the complete 8-byte base descriptor is present. */
+                if (responseEnd - offset < 8)
+                {
+                    truncated = true;
+                    break;
+                }
+                uint8_t opCode = reportAllOps[offset];
+                uint16_t serviceAction = bytes_To_Uint16(reportAllOps[offset + 2], reportAllOps[offset + 3]);
+                bool serviceActionValid = reportAllOps[offset + 5] & BIT0;
+                bool cdlp = reportAllOps[offset + 5] & BIT1;
+                uint32_t increment = 8;
+                if (cdlp)
+                {
+                    increment = 20;
+                }
+                if (responseEnd - offset < increment)
+                {
+                    truncated = true;
+                    break;
+                }
+                if (0x9E == opCode)
+                {
+                    if (serviceActionValid)
+                    {
+                        if (serviceAction == 0x17)
+                        {
+                            depopFeatures->valid = true;
+                            depopFeatures->getPhysicalElementStatusSupported = SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+                        }
+                        else if (serviceAction == 0x18)
+                        {
+                            depopFeatures->valid = true;
+                            depopFeatures->removeElementAndTruncateSupported = SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+                        }
+                        else if (serviceAction == 0x19)
+                        {
+                            depopFeatures->valid = true;
+                            depopFeatures->repopulateElementsSupported = SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+                        }
+                        else if (serviceAction == 0x1A)
+                        {
+                            depopFeatures->valid = true;
+                            depopFeatures->removeElementAndModifyZonesSupported = SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+                            break; // reported in order, so this is the last one that could show up
+                        }
+                    }
+                }
+                offset += increment;
+            }
+            if (!truncated)
+            {
+                if (depopFeatures->getPhysicalElementStatusSupported == SCSI_CMD_SUPPORT_UNKNOWN)
+                {
+                    depopFeatures->getPhysicalElementStatusSupported = SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+                }
+                if (depopFeatures->removeElementAndTruncateSupported == SCSI_CMD_SUPPORT_UNKNOWN)
+                {
+                    depopFeatures->removeElementAndTruncateSupported = SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+                }
+                if (depopFeatures->repopulateElementsSupported == SCSI_CMD_SUPPORT_UNKNOWN)
+                {
+                    depopFeatures->repopulateElementsSupported = SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+                }
+                if (depopFeatures->removeElementAndModifyZonesSupported == SCSI_CMD_SUPPORT_UNKNOWN)
+                {
+                    depopFeatures->removeElementAndModifyZonesSupported = SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+                }
+            }
+            else
+            {
+                ret = FAILURE;
+            }
+        }
+        else if (is_Invalid_Opcode(device->drive_info.lastCommandSenseData, SPC3_SENSE_LEN))
+        {
+            ret = NOT_SUPPORTED;
+        }
+        // TODO: Other error states
+        safe_free_aligned(&reportAllOps);
+    }
+    return ret;
+}
+
+M_PARAM_RO(1)
+M_PARAM_RW(2)
+static eReturnValues get_SCSI_Depop_Command_Support_Individual(const tDevice * M_NONNULL device, tSCSI_Depop_Features* M_NONNULL depopFeatures)
+{
+    eReturnValues ret = SUCCESS;
+    const uint8_t opcodeToCheck = 0x9E;
+    const uint8_t serviceActionToCheckStart = 0x17;
+    uint8_t loopLimit = 3;
+    if (get_Device_Zoned_Type(device) == ZONED_TYPE_HOST_MANAGED || get_Device_Zoned_Type(device) == ZONED_TYPE_HOST_AWARE)
+    {
+        loopLimit = 4;
+    }
+    else
+    {
+        depopFeatures->removeElementAndModifyZonesSupported = SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+    }
+
+    scsiOperationCodeInfoRequest request;
+    for (uint8_t iter = 0; iter < loopLimit; ++iter)
+    {
+        M_INITIALIZE_STRUCTURE(&request, sizeof(scsiOperationCodeInfoRequest));
+        request.operationCode = opcodeToCheck;
+        request.serviceActionValid = true;
+        request.serviceAction = serviceActionToCheckStart + iter;
+        eSCSICmdSupport scsiCmdSupport = is_SCSI_Operation_Code_Supported(device, &request);
+        switch(serviceActionToCheckStart + iter)
+        {
+            case 0x17:
+                depopFeatures->valid = true;
+                depopFeatures->getPhysicalElementStatusSupported = scsiCmdSupport;
+                break;
+            case 0x18:
+                depopFeatures->valid = true;
+                depopFeatures->removeElementAndTruncateSupported = scsiCmdSupport;
+                break;
+            case 0x19:
+                depopFeatures->valid = true;
+                depopFeatures->repopulateElementsSupported = scsiCmdSupport;
+                break;
+            case 0x1A:
+                depopFeatures->valid = true;
+                depopFeatures->removeElementAndModifyZonesSupported = scsiCmdSupport;
+                break;
+        }
+        if (is_Invalid_Opcode(device->drive_info.lastCommandSenseData, SPC3_SENSE_LEN))
+        {
+            // No point asking again if we were told this operation code is invalid (request supported opcodes)
+            break;
+        }
+        // TODO: Other conditions to exit early for.
+    }
+    return ret;
+}
+
+M_PARAM_RO(1)
+M_PARAM_RW(2)
+static eReturnValues get_SCSI_Depop_Features(const tDevice * M_NONNULL device, tSCSI_Depop_Features* M_NONNULL depopFeatures)
+{
+    eReturnValues ret = SUCCESS;
+    if (depopFeatures == M_NULLPTR)
+    {
+        ret = BAD_PARAMETER;
+    }
+    else if (validate_SCSI_Depop_Features_Input(depopFeatures))
+    {
+        initialize_SCSI_Depop_Features_Output(depopFeatures);
+        if (SUCCESS == get_SCSI_Depop_Time(device, &depopFeatures->depopulationTime))
+        {
+            depopFeatures->depopulationTime = depopFeatures->depopulationTime;
+            depopFeatures->depopulationTimeValid = true;
+            depopFeatures->valid = true;
+        }
+        ret = get_SCSI_Depop_Command_Support_All(device, depopFeatures);
+        // TODO: Need to decide whether to keep making more requests or not.
+        // Is the drive in a bad state where it cannot answer correctly?
+        // Or was the failure for a different reason?
+        if (SUCCESS != ret)
+        {
+            // Fallback: Try each op individually.
+            ret = get_SCSI_Depop_Command_Support_Individual(device, depopFeatures);
+        }
+    }
+    return ret;
 }
 
 M_PARAM_RO(1)
@@ -50,87 +515,51 @@ OPENSEA_OPERATIONS_API bool is_Depopulation_Feature_Supported(const tDevice* M_N
     bool supported = false;
     if (get_Device_DriveType(device) == ATA_DRIVE)
     {
-        // support is listed in the ID Data log, supported capabilities page
-        DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, LEGACY_DRIVE_SEC_SIZE);
-        if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
-                                                 ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES, supportedCapabilities,
-                                                 LEGACY_DRIVE_SEC_SIZE, 0))
+        tATA_Depop_Features depopFeatures;
+        M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tATA_Depop_Features));
+        depopFeatures.version = ATA_DEPOP_FEATURES_VERSION;
+        depopFeatures.size = sizeof(tATA_Depop_Features);
+        if (SUCCESS == get_ATA_Depop_Features(device, &depopFeatures))
         {
-            uint64_t supportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
-                supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
-                supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
-            if (supportedCapabilitiesQWord0 & BIT63 && get_8bit_range_uint64(supportedCapabilitiesQWord0, 23, 16) ==
-                                                           0x03) // make sure required bits/fields are there...checking
-                                                                 // for bit63 to be 1 and page number to be 3
+            if (depopFeatures.valid && depopFeatures.removeElementAndTruncateSupported == true)
             {
-                uint64_t supportedCapabilitiesQWord18 = M_BytesTo8ByteValue(
-                    supportedCapabilities[159], supportedCapabilities[158], supportedCapabilities[157],
-                    supportedCapabilities[156], supportedCapabilities[155], supportedCapabilities[154],
-                    supportedCapabilities[153], supportedCapabilities[152]);
-                if (supportedCapabilitiesQWord18 & BIT63) // making sure this is set for "validity"
-                {
-                    if (supportedCapabilitiesQWord18 & BIT1 &&
-                        supportedCapabilitiesQWord18 & BIT0) // checking for both commands to be supported
-                    {
-                        supported = true;
-                    }
-                }
-                // get depopulation execution time
+                supported = true;
                 if (depopulationTime != M_NULLPTR)
                 {
-                    uint64_t supportedCapabilitiesQWord19 = M_BytesTo8ByteValue(
-                        supportedCapabilities[167], supportedCapabilities[166], supportedCapabilities[165],
-                        supportedCapabilities[164], supportedCapabilities[163], supportedCapabilities[162],
-                        supportedCapabilities[161], supportedCapabilities[160]);
-                    if (supportedCapabilitiesQWord19 & BIT63) // check for validity
-                    {
-                        *depopulationTime = supportedCapabilitiesQWord19 & UINT64_C(0x7FFFFFFFFFFFFFFF);
-                    }
-                    else
-                    {
-                        *depopulationTime =
-                            UINT64_MAX; // so we can set the timeout on the command or say "time not reported"
-                    }
+                    *depopulationTime = depopFeatures.depopulationTime;
                 }
             }
         }
     }
     else if (get_Device_DriveType(device) == SCSI_DRIVE)
     {
-        // send some report supported operation code commands to figure it out
-        scsiOperationCodeInfoRequest getElementStatusSup;
-        scsiOperationCodeInfoRequest removeAndTruncateSup;
-        M_INITIALIZE_STRUCTURE(&getElementStatusSup, sizeof(scsiOperationCodeInfoRequest));
-        M_INITIALIZE_STRUCTURE(&removeAndTruncateSup, sizeof(scsiOperationCodeInfoRequest));
-        getElementStatusSup.operationCode          = 0x9E;
-        getElementStatusSup.serviceActionValid     = true;
-        getElementStatusSup.serviceAction          = 0x17;
-        removeAndTruncateSup.operationCode         = 0x9E;
-        removeAndTruncateSup.serviceActionValid    = true;
-        removeAndTruncateSup.serviceAction         = 0x18;
-        eSCSICmdSupport getElementStatusSupported  = is_SCSI_Operation_Code_Supported(device, &getElementStatusSup);
-        eSCSICmdSupport removeAndTruncateSupported = is_SCSI_Operation_Code_Supported(device, &removeAndTruncateSup);
-        if (removeAndTruncateSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD &&
-            getElementStatusSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+        tSCSI_Depop_Features depopFeatures;
+        M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tSCSI_Depop_Features));
+        depopFeatures.version = SCSI_DEPOP_FEATURES_VERSION;
+        depopFeatures.size = sizeof(tSCSI_Depop_Features);
+        if (SUCCESS == get_SCSI_Depop_Features(device, &depopFeatures))
         {
-            supported = true;
-        }
-        if (depopulationTime != M_NULLPTR)
-        {
-            *depopulationTime = UINT64_MAX;
-            DECLARE_ZERO_INIT_ARRAY(uint8_t, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN);
-            if (SUCCESS == scsi_Inquiry(device, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN,
-                                        BLOCK_DEVICE_CHARACTERISTICS, true, false))
+            if (depopFeatures.valid)
             {
-                *depopulationTime = M_BytesTo4ByteValue(blockDeviceCharacteristics[12], blockDeviceCharacteristics[13],
-                                                        blockDeviceCharacteristics[14], blockDeviceCharacteristics[15]);
-                // Work around for SATLs
-                // Some do not support report supported operation codes, so this relies on this field being non-zero.
-                // Only flip this if the commands above are reporting "unknown" which means the lookup returned
-                // something like invalid command operation code, or something like that.
-                if (!supported && *depopulationTime > 0 && getElementStatusSupported == SCSI_CMD_SUPPORT_UNKNOWN)
+                if (depopFeatures.depopulationTimeValid && depopFeatures.depopulationTime > 0)
                 {
                     supported = true;
+                    if (depopulationTime != M_NULLPTR)
+                    {
+                        *depopulationTime = depopFeatures.depopulationTime;
+                    }
+                }
+                if (depopFeatures.removeElementAndTruncateSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+                {
+                    supported = true;
+                }
+                else if (depopFeatures.removeElementAndTruncateSupported == SCSI_CMD_SUPPORT_NOT_SUPPORTED)
+                {
+                    supported = false;
+                }
+                if (supported && depopFeatures.depopulationTimeValid == false && depopulationTime != M_NULLPTR)
+                {
+                    *depopulationTime = UINT64_MAX;
                 }
             }
         }
@@ -335,7 +764,11 @@ OPENSEA_OPERATIONS_API void show_Physical_Element_Descriptors_2(uint32_t        
     print_str("\t S - storage element\n");
 
     print_str("\nApproximate time to depopulate: ");
-    if (is_Possible_Invalid_Depop_Time_Value(depopulateTime) == false)
+    if (depopulateTime == UINT64_MAX || depopulateTime == 0)
+    {
+        print_str("Not reported\n");
+    }
+    else
     {
         uint16_t days    = UINT16_C(0);
         uint8_t  hours   = UINT8_C(0);
@@ -344,10 +777,12 @@ OPENSEA_OPERATIONS_API void show_Physical_Element_Descriptors_2(uint32_t        
         convert_Seconds_To_Displayable_Time(depopulateTime, M_NULLPTR, &days, &hours, &minutes, &seconds);
         print_Time_To_Screen(M_NULLPTR, &days, &hours, &minutes, &seconds);
         print_str("\n");
-    }
-    else
-    {
-        printf("Not reported or possible invalid time reported: %" PRIu64 ".\n", depopulateTime);
+        if (is_Possible_Invalid_Depop_Time_Value(depopulateTime))
+        {
+            print_str("NOTE: This time value may not be an accurate estimate of true completion\n");
+            print_str("      time. The reported time is commonly seen as a placeholder/maximum\n");
+            print_str("      value rather than an exact estimate.\n");
+        }
     }
     if (depopElementID > 0)
     {
@@ -539,6 +974,36 @@ OPENSEA_OPERATIONS_API eReturnValues depopulate_Physical_Element(const tDevice* 
     return ret;
 }
 
+static M_INLINE bool is_Depop_In_Progress(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x24);
+}
+
+static M_INLINE bool is_Repop_In_Progress(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x25);
+}
+
+static M_INLINE bool is_Depop_Microcode_Activation_Required(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x1E);
+}
+
+static M_INLINE bool is_Depop_Invalid_Field_In_CDB(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_ILLEGAL_REQUEST && asc == 0x24 && ascq == 0x00);
+}
+
+static M_INLINE bool is_Depop_Failed(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_MEDIUM_ERROR && asc == 0x31 && ascq == 0x04);
+}
+
+static M_INLINE bool is_Repop_Failed(uint8_t senseKey, uint8_t asc, uint8_t ascq)
+{
+    return M_ToBool(senseKey == SENSE_KEY_MEDIUM_ERROR && asc == 0x31 && ascq == 0x05);
+}
+
 M_PARAM_RO(1)
 M_PARAM_WO(2)
 M_PARAM_WO(3)
@@ -554,28 +1019,27 @@ static eReturnValues ata_get_Depopulate_Progress(const tDevice* M_NONNULL device
     if (SUCCESS == ata_Request_Sense_Data(device, &senseKey, &asc, &ascq))
     {
         ret = SUCCESS;
-        if (senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x24) // depop in progress
+        if (is_Depop_In_Progress(senseKey, asc, ascq))
         {
-
             *depopStatus = DEPOP_IN_PROGRESS;
         }
-        else if (senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x25) // repop in progress
+        else if (is_Repop_In_Progress(senseKey, asc, ascq))
         {
             *depopStatus = DEPOP_REPOP_IN_PROGRESS;
         }
-        else if (senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x1E) // microcode activation required
+        else if (is_Depop_Microcode_Activation_Required(senseKey, asc, ascq))
         {
             *depopStatus = DEPOP_MICROCODE_NEEDS_ACTIVATION;
         }
-        else if (senseKey == SENSE_KEY_ILLEGAL_REQUEST && asc == 0x24 && ascq == 0x00) // invalid field in CDB
+        else if (is_Depop_Invalid_Field_In_CDB(senseKey, asc, ascq))
         {
             *depopStatus = DEPOP_INVALID_FIELD;
         }
-        else if (senseKey == SENSE_KEY_MEDIUM_ERROR && asc == 0x31 && ascq == 0x04) // depop failed
+        else if (is_Depop_Failed(senseKey, asc, ascq))
         {
             *depopStatus = DEPOP_FAILED;
         }
-        else if (senseKey == SENSE_KEY_MEDIUM_ERROR && asc == 0x31 && ascq == 0x05) // repop failed
+        else if (is_Repop_Failed(senseKey, asc, ascq))
         {
             *depopStatus = DEPOP_REPOP_FAILED;
         }
@@ -649,7 +1113,7 @@ static eReturnValues ata_get_Depopulate_Progress(const tDevice* M_NONNULL device
 
     if (progress != M_NULLPTR)
     {
-        if (*depopStatus == DEPOP_REPOP_IN_PROGRESS)
+        if (*depopStatus == DEPOP_REPOP_IN_PROGRESS || *depopStatus == DEPOP_IN_PROGRESS)
         {
             *progress = 255.0;
         }
@@ -678,36 +1142,27 @@ static eReturnValues scsi_get_Depopulate_Progress(const tDevice* M_NONNULL devic
         ret = SUCCESS;
         get_Sense_Data_Fields(senseData, SPC3_SENSE_LEN, &senseFields);
         // now that we've read all the fields, check for known sense data and fill in progress if any.
-        if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_NOT_READY && senseFields.scsiStatusCodes.asc == 0x04 &&
-            senseFields.scsiStatusCodes.ascq == 0x24) // depop in progress
+        if (is_Depop_In_Progress(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_IN_PROGRESS;
         }
-        else if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_NOT_READY &&
-                 senseFields.scsiStatusCodes.asc == 0x04 &&
-                 senseFields.scsiStatusCodes.ascq == 0x25) // repop in progress
+        else if (is_Repop_In_Progress(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_REPOP_IN_PROGRESS;
         }
-        else if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_NOT_READY &&
-                 senseFields.scsiStatusCodes.asc == 0x04 &&
-                 senseFields.scsiStatusCodes.ascq == 0x1E) // microcode activation required
+        else if (is_Depop_Microcode_Activation_Required(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_MICROCODE_NEEDS_ACTIVATION;
         }
-        else if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_ILLEGAL_REQUEST &&
-                 senseFields.scsiStatusCodes.asc == 0x24 &&
-                 senseFields.scsiStatusCodes.ascq == 0x00) // invalid field in CDB
+        else if (is_Depop_Invalid_Field_In_CDB(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_INVALID_FIELD;
         }
-        else if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_MEDIUM_ERROR &&
-                 senseFields.scsiStatusCodes.asc == 0x31 && senseFields.scsiStatusCodes.ascq == 0x04) // depop failed
+        else if (is_Depop_Failed(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_FAILED;
         }
-        else if (senseFields.scsiStatusCodes.senseKey == SENSE_KEY_MEDIUM_ERROR &&
-                 senseFields.scsiStatusCodes.asc == 0x31 && senseFields.scsiStatusCodes.ascq == 0x05) // repop failed
+        else if (is_Repop_Failed(senseFields.scsiStatusCodes.senseKey, senseFields.scsiStatusCodes.asc, senseFields.scsiStatusCodes.ascq))
         {
             *depopStatus = DEPOP_REPOP_FAILED;
         }
@@ -725,7 +1180,7 @@ static eReturnValues scsi_get_Depopulate_Progress(const tDevice* M_NONNULL devic
 
     if (progress != M_NULLPTR)
     {
-        if (*depopStatus == DEPOP_REPOP_IN_PROGRESS)
+        if (*depopStatus == DEPOP_REPOP_IN_PROGRESS || *depopStatus == DEPOP_IN_PROGRESS)
         {
             if (progress != M_NULLPTR && senseFields.senseKeySpecificInformation.senseKeySpecificValid &&
                 senseFields.senseKeySpecificInformation.type == SENSE_KEY_SPECIFIC_PROGRESS_INDICATION)
@@ -843,9 +1298,10 @@ M_NULL_TERM_STRING(2)
 M_PARAM_RO(2)
 static M_INLINE void print_Depop_Start(uint64_t depopTime, const char* M_NONNULL operation)
 {
-    if (is_Possible_Invalid_Depop_Time_Value(depopTime))
+    printf("Starting %s.\n", operation);
+    if (depopTime == UINT64_MAX || depopTime == 0)
     {
-        printf("Starting %s. Approximate time until completion is not available.\n", operation);
+        print_str("Not reported\n");
     }
     else
     {
@@ -857,6 +1313,12 @@ static M_INLINE void print_Depop_Start(uint64_t depopTime, const char* M_NONNULL
         printf("Starting %s. Approximate time until completion: ", operation);
         print_Time_To_Screen(M_NULLPTR, &days, &hours, &minutes, &seconds);
         print_str("\n");
+        if (is_Possible_Invalid_Depop_Time_Value(depopTime))
+        {
+            print_str("NOTE: This time value may not be an accurate estimate of true completion\n");
+            print_str("      time. The reported time is commonly seen as a placeholder/maximum\n");
+            print_str("      value rather than an exact estimate.\n");
+        }
     }
     print_str("Do not remove power or attempt other access as interrupting it may make\n");
     print_str("the drive unusable or require performing this command again!!\n");
@@ -1014,7 +1476,7 @@ static eReturnValues check_Depop_Command_Result_ATA(const tDevice* M_NONNULL dev
     uint8_t ascq                      = UINT8_C(0);
     if (SUCCESS == ata_Request_Sense_Data(device, &senseKey, &asc, &ascq))
     {
-        if (senseKey == SENSE_KEY_NOT_READY && asc == 0x04 && ascq == 0x1E) // microcode activation required
+        if (is_Depop_Microcode_Activation_Required(senseKey, asc, ascq))
         {
             if (device->deviceVerbosity >= VERBOSITY_DEFAULT)
             {
@@ -1022,12 +1484,12 @@ static eReturnValues check_Depop_Command_Result_ATA(const tDevice* M_NONNULL dev
             }
             ret = FAILURE;
         }
-        else if (senseKey == SENSE_KEY_ILLEGAL_REQUEST && asc == 0x24 && ascq == 0x00)
+        else if (is_Depop_Invalid_Field_In_CDB(senseKey, asc, ascq))
         {
             ret = FAILURE;
             ret = determine_Depop_Failure_Reason(device, ret, operation, elementDescriptorID, requestedMaxLBA);
         }
-        else if (senseKey == SENSE_KEY_ILLEGAL_REQUEST && asc == 0x2C && ascq == 0x00)
+        else if (senseKey == SENSE_KEY_ILLEGAL_REQUEST && asc == 0x2C && ascq == 0x00) // command sequence error
         {
             ret = FAILURE;
         }
@@ -1097,13 +1559,13 @@ M_PARAM_RO(2) static eReturnValues poll_Depop_Progress(const tDevice* M_NONNULL 
     {
         delay_Seconds(delayTime);
         progressCheck = get_Depopulate_Progress(device, &depopStatus, &progress);
-        if (depopStatus == DEPOP_IN_PROGRESS)
+        if (progressCheck == SUCCESS && (depopStatus == DEPOP_IN_PROGRESS || depopStatus == DEPOP_REPOP_IN_PROGRESS))
         {
             if (progress > 100.0)
             {
                 if (device->deviceVerbosity >= VERBOSITY_DEFAULT)
                 {
-                    printf("\r%s is progress, but progress indication is not available.", operation);
+                    printf("\r%s is in progress, but progress indication is not available.", operation);
                 }
             }
             else
@@ -1114,21 +1576,28 @@ M_PARAM_RO(2) static eReturnValues poll_Depop_Progress(const tDevice* M_NONNULL 
                 }
             }
         }
-    } while (depopStatus == DEPOP_IN_PROGRESS && progressCheck == SUCCESS);
-    switch (depopStatus)
+    } while ((depopStatus == DEPOP_IN_PROGRESS || depopStatus == DEPOP_REPOP_IN_PROGRESS) && progressCheck == SUCCESS);
+    if (progressCheck == SUCCESS)
     {
-    case DEPOP_NOT_IN_PROGRESS:
-        ret = SUCCESS;
-        break;
-    case DEPOP_FAILED:
-    case DEPOP_REPOP_FAILED:
-        ret = FAILURE;
-        break;
-    case DEPOP_INVALID_FIELD:
-    case DEPOP_MICROCODE_NEEDS_ACTIVATION:
-    default:
+        switch (depopStatus)
+        {
+        case DEPOP_NOT_IN_PROGRESS:
+            ret = SUCCESS;
+            break;
+        case DEPOP_FAILED:
+        case DEPOP_REPOP_FAILED:
+            ret = FAILURE;
+            break;
+        case DEPOP_INVALID_FIELD:
+        case DEPOP_MICROCODE_NEEDS_ACTIVATION:
+        default:
+            ret = UNKNOWN;
+            break;
+        }
+    }
+    else
+    {
         ret = UNKNOWN;
-        break;
     }
     return ret;
 }
@@ -1195,62 +1664,18 @@ static bool is_Depopulate_And_Modify_Zones_Supported_ATA(const tDevice* M_NONNUL
                                                          uint64_t* M_NULLABLE     depopulationTime)
 {
     bool supported = false;
-    // support is listed in the ID Data log, supported capabilities page
-    DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, LEGACY_DRIVE_SEC_SIZE);
-    if (depopulationTime != M_NULLPTR)
+    tATA_Depop_Features depopFeatures;
+    M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tATA_Depop_Features));
+    depopFeatures.version = ATA_DEPOP_FEATURES_VERSION;
+    depopFeatures.size = sizeof(tATA_Depop_Features);
+    if (SUCCESS == get_ATA_Depop_Features(device, &depopFeatures))
     {
-        if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
-                                                 ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES, supportedCapabilities,
-                                                 LEGACY_DRIVE_SEC_SIZE, 0))
+        if (depopFeatures.valid && depopFeatures.removeElementAndModifyZonesSupported == true)
         {
-            uint64_t supportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
-                supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
-                supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
-            if (supportedCapabilitiesQWord0 & BIT63 &&
-                get_8bit_range_uint64(supportedCapabilitiesQWord0, 23, 16) ==
-                    ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES) // make sure required bits/fields are there...checking
-                                                            // for bit63 to be 1 and page number to be 3
+            supported = true;
+            if (depopulationTime != M_NULLPTR)
             {
-                // get depopulation execution time
-                uint64_t supportedCapabilitiesQWord19 = M_BytesTo8ByteValue(
-                    supportedCapabilities[167], supportedCapabilities[166], supportedCapabilities[165],
-                    supportedCapabilities[164], supportedCapabilities[163], supportedCapabilities[162],
-                    supportedCapabilities[161], supportedCapabilities[160]);
-                if (supportedCapabilitiesQWord19 & BIT63) // check for validity
-                {
-                    *depopulationTime = supportedCapabilitiesQWord19 & UINT64_C(0x7FFFFFFFFFFFFFFF);
-                }
-                else
-                {
-                    *depopulationTime =
-                        UINT64_MAX; // so we can set the timeout on the command or say "time not reported"
-                }
-            }
-        }
-        M_INITIALIZE_STRUCTURE(supportedCapabilities, SIZE_OF_STACK_ARRAY(supportedCapabilities));
-    }
-    if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
-                                             ATA_ID_DATA_LOG_ZONED_DEVICE_INFORMATION, supportedCapabilities,
-                                             LEGACY_DRIVE_SEC_SIZE, 0))
-    {
-        uint64_t supportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
-            supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
-            supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
-        if (supportedCapabilitiesQWord0 & BIT63 &&
-            get_8bit_range_uint64(supportedCapabilitiesQWord0, 23, 16) ==
-                ATA_ID_DATA_LOG_ZONED_DEVICE_INFORMATION) // make sure required bits/fields are there...checking for
-                                                          // bit63 to be 1 and page number to be 9
-        {
-            uint64_t supportedCapabilitiesQWord1 =
-                M_BytesTo8ByteValue(supportedCapabilities[15], supportedCapabilities[14], supportedCapabilities[13],
-                                    supportedCapabilities[12], supportedCapabilities[11], supportedCapabilities[10],
-                                    supportedCapabilities[9], supportedCapabilities[8]);
-            if (supportedCapabilitiesQWord1 & BIT63) // making sure this is set for "validity"
-            {
-                if (supportedCapabilitiesQWord1 & BIT1)
-                {
-                    supported = true;
-                }
+                *depopulationTime = depopFeatures.depopulationTime;
             }
         }
     }
@@ -1263,25 +1688,33 @@ static bool is_Depopulate_And_Modify_Zones_Supported_SCSI(const tDevice* M_NONNU
                                                           uint64_t* M_NULLABLE     depopulationTime)
 {
     bool supported = false;
-    // send some report supported operation code commands to figure it out
-    scsiOperationCodeInfoRequest removeAndTruncateSup;
-    M_INITIALIZE_STRUCTURE(&removeAndTruncateSup, sizeof(scsiOperationCodeInfoRequest));
-    removeAndTruncateSup.operationCode         = 0x9E;
-    removeAndTruncateSup.serviceActionValid    = true;
-    removeAndTruncateSup.serviceAction         = 0x1A;
-    eSCSICmdSupport removeAndTruncateSupported = is_SCSI_Operation_Code_Supported(device, &removeAndTruncateSup);
-    if (removeAndTruncateSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+    tSCSI_Depop_Features depopFeatures;
+    M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tSCSI_Depop_Features));
+    depopFeatures.version = SCSI_DEPOP_FEATURES_VERSION;
+    depopFeatures.size = sizeof(tSCSI_Depop_Features);
+    if (SUCCESS == get_SCSI_Depop_Features(device, &depopFeatures))
     {
-        supported = true;
-        if (depopulationTime != M_NULLPTR)
+        if (depopFeatures.valid)
         {
-            *depopulationTime = UINT64_MAX;
-            DECLARE_ZERO_INIT_ARRAY(uint8_t, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN);
-            if (SUCCESS == scsi_Inquiry(device, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN,
-                                        BLOCK_DEVICE_CHARACTERISTICS, true, false))
+            if (depopFeatures.depopulationTimeValid && depopFeatures.depopulationTime > 0)
             {
-                *depopulationTime = M_BytesTo4ByteValue(blockDeviceCharacteristics[12], blockDeviceCharacteristics[13],
-                                                        blockDeviceCharacteristics[14], blockDeviceCharacteristics[15]);
+                supported = true;
+                if (depopulationTime != M_NULLPTR)
+                {
+                    *depopulationTime = depopFeatures.depopulationTime;
+                }
+            }
+            if (depopFeatures.removeElementAndModifyZonesSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+            {
+                supported = true;
+            }
+            else if (depopFeatures.removeElementAndModifyZonesSupported == SCSI_CMD_SUPPORT_NOT_SUPPORTED)
+            {
+                supported = false;
+            }
+            if (supported && depopFeatures.depopulationTimeValid == false && depopulationTime != M_NULLPTR)
+            {
+                *depopulationTime = UINT64_MAX;
             }
         }
     }
@@ -1331,46 +1764,18 @@ M_PARAM_WO(2)
 static bool is_Repopulate_Feature_Supported_ATA(const tDevice* M_NONNULL device, uint64_t* M_NULLABLE depopulationTime)
 {
     bool supported = false;
-    // support is listed in the ID Data log, supported capabilities page
-    DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, LEGACY_DRIVE_SEC_SIZE);
-    if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
-                                             ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES, supportedCapabilities,
-                                             LEGACY_DRIVE_SEC_SIZE, 0))
+    tATA_Depop_Features depopFeatures;
+    M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tATA_Depop_Features));
+    depopFeatures.version = ATA_DEPOP_FEATURES_VERSION;
+    depopFeatures.size = sizeof(tATA_Depop_Features);
+    if (SUCCESS == get_ATA_Depop_Features(device, &depopFeatures))
     {
-        uint64_t supportedCapabilitiesQWord0 = M_BytesTo8ByteValue(
-            supportedCapabilities[7], supportedCapabilities[6], supportedCapabilities[5], supportedCapabilities[4],
-            supportedCapabilities[3], supportedCapabilities[2], supportedCapabilities[1], supportedCapabilities[0]);
-        if (supportedCapabilitiesQWord0 & BIT63 && get_8bit_range_uint64(supportedCapabilitiesQWord0, 23, 16) ==
-                                                       0x03) // make sure required bits/fields are there...checking
-                                                             // for bit63 to be 1 and page number to be 3
+        if (depopFeatures.valid && depopFeatures.repopulateElementsSupported == true)
         {
-            uint64_t supportedCapabilitiesQWord18 =
-                M_BytesTo8ByteValue(supportedCapabilities[159], supportedCapabilities[158], supportedCapabilities[157],
-                                    supportedCapabilities[156], supportedCapabilities[155], supportedCapabilities[154],
-                                    supportedCapabilities[153], supportedCapabilities[152]);
-            if (supportedCapabilitiesQWord18 & BIT63) // making sure this is set for "validity"
-            {
-                if (supportedCapabilitiesQWord18 & BIT2)
-                {
-                    supported = true;
-                }
-            }
-            // get depopulation execution time
+            supported = true;
             if (depopulationTime != M_NULLPTR)
             {
-                uint64_t supportedCapabilitiesQWord19 = M_BytesTo8ByteValue(
-                    supportedCapabilities[167], supportedCapabilities[166], supportedCapabilities[165],
-                    supportedCapabilities[164], supportedCapabilities[163], supportedCapabilities[162],
-                    supportedCapabilities[161], supportedCapabilities[160]);
-                if (supportedCapabilitiesQWord19 & BIT63) // check for validity
-                {
-                    *depopulationTime = supportedCapabilitiesQWord19 & UINT64_C(0x7FFFFFFFFFFFFFFF);
-                }
-                else
-                {
-                    *depopulationTime =
-                        UINT64_MAX; // so we can set the timeout on the command or say "time not reported"
-                }
+                *depopulationTime = depopFeatures.depopulationTime;
             }
         }
     }
@@ -1382,25 +1787,33 @@ M_PARAM_WO(2)
 static bool is_Repopulate_Feature_Supported_SCSI(const tDevice* M_NONNULL device, uint64_t* M_NULLABLE depopulationTime)
 {
     bool supported = false;
-    // send some report supported operation code commands to figure it out
-    scsiOperationCodeInfoRequest repopulateSup;
-    M_INITIALIZE_STRUCTURE(&repopulateSup, sizeof(scsiOperationCodeInfoRequest));
-    repopulateSup.operationCode         = 0x9E;
-    repopulateSup.serviceActionValid    = true;
-    repopulateSup.serviceAction         = 0x19;
-    eSCSICmdSupport repopulateSupported = is_SCSI_Operation_Code_Supported(device, &repopulateSup);
-    if (repopulateSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+    tSCSI_Depop_Features depopFeatures;
+    M_INITIALIZE_STRUCTURE(&depopFeatures, sizeof(tSCSI_Depop_Features));
+    depopFeatures.version = SCSI_DEPOP_FEATURES_VERSION;
+    depopFeatures.size = sizeof(tSCSI_Depop_Features);
+    if (SUCCESS == get_SCSI_Depop_Features(device, &depopFeatures))
     {
-        supported = true;
-        if (depopulationTime != M_NULLPTR)
+        if (depopFeatures.valid)
         {
-            *depopulationTime = UINT64_MAX;
-            DECLARE_ZERO_INIT_ARRAY(uint8_t, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN);
-            if (SUCCESS == scsi_Inquiry(device, blockDeviceCharacteristics, VPD_BLOCK_DEVICE_CHARACTERISTICS_LEN,
-                                        BLOCK_DEVICE_CHARACTERISTICS, true, false))
+            if (depopFeatures.depopulationTimeValid && depopFeatures.depopulationTime > 0)
             {
-                *depopulationTime = M_BytesTo4ByteValue(blockDeviceCharacteristics[12], blockDeviceCharacteristics[13],
-                                                        blockDeviceCharacteristics[14], blockDeviceCharacteristics[15]);
+                supported = true;
+                if (depopulationTime != M_NULLPTR)
+                {
+                    *depopulationTime = depopFeatures.depopulationTime;
+                }
+            }
+            if (depopFeatures.repopulateElementsSupported == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+            {
+                supported = true;
+            }
+            else if (depopFeatures.repopulateElementsSupported == SCSI_CMD_SUPPORT_NOT_SUPPORTED)
+            {
+                supported = false;
+            }
+            if (supported && depopFeatures.depopulationTimeValid == false && depopulationTime != M_NULLPTR)
+            {
+                *depopulationTime = UINT64_MAX;
             }
         }
     }
