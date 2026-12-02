@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
-//
-// Do NOT modify or remove this copyright and license
-//
-// Copyright (c) 2012-2026 Seagate Technology LLC and/or its Affiliates, All Rights Reserved
-//
-// This software is subject to the terms of the Mozilla Public
-// License, v. 2.0. If a copy of the MPL was not distributed with this
-// file, You can obtain one at http://mozilla.org/MPL/2.0/.
-//
-// ******************************************************************************************
-//
-// \file firmware_download.h
-// \brief This file defines the function for performing a firmware download to a drive
+
+//! \file firmware_download.h
+//! \brief Defines functions and macros for performing firmware downloads to drives
+//! \copyright
+//! Do NOT modify or remove this copyright and license
+//!
+//! Copyright (c) 2012-2026 Seagate Technology LLC and/or its Affiliates, All Rights Reserved
+//!
+//! This software is subject to the terms of the Mozilla Public License, v. 2.0.
+//! If a copy of the MPL was not distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 #pragma once
 
@@ -23,22 +20,30 @@ extern "C"
 {
 #endif
 
-    // NOTE: This is not exactly the same as the previous structure in cmds.h!
-    //       it is recommended you use these value for these functions instead for the operation and it will translate
-    //       them to a mode for you!
+    //! \brief Enumeration of modes that can be used for a firmware update in \a firmwareUpdateData
+    //! \details This allows specifying which method to update a device firmware. Supported modes can be queried
+    //! from most modern devices. Very old devices (SCSI-1) may not be able to report capabilities and you should assume
+    //! only the "Full" update mode is supported. If a device is too old for the modern, standardized update commands, then
+    //! firmware update support is vendor unique and this method will not work at all. For SCSI drives, this means it must
+    //! support the "write buffer" command with modes specifying firmware updates/microcode updates. For ATA drives, this
+    //! means it must support the "download microcode" command with appropriate modes for firmware updates.
+    //! \note This is not exactly the same as the previous structure in cmds.h!
+    //! It is recommended you use these value for the functions in firmware_download.h instead for the operation
+    //! and it will translate them to the proper mode for you!
     typedef enum eFirmwareUpdateModeEnum
     {
-        FWDL_UPDATE_MODE_ACTIVATE,
-        FWDL_UPDATE_MODE_FULL,
-        FWDL_UPDATE_MODE_TEMP, // obsolete in modern standards. Not recommended for use
-        FWDL_UPDATE_MODE_SEGMENTED,
-        FWDL_UPDATE_MODE_DEFERRED,
-        FWDL_UPDATE_MODE_DEFERRED_SELECT_ACTIVATE, // SAS Only! If this is used on ATA, the activation event can only be
-                                                   // a power cycle. This is treated exactly the same as above on ATA.
-        FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE,   // not exactly the same as "segmented" but similar behavior. More
-                                                   // appropriate for Win10+ updates
-        /* new modes here before automatic! */
-        FWDL_UPDATE_MODE_AUTOMATIC = 0xFF // This will look up the best possible mode for you!
+        FWDL_UPDATE_MODE_ACTIVATE, //!< Specifies activating the firmware previously sent to the device with a deferred download mode.
+        FWDL_UPDATE_MODE_FULL, //!< Specifies sending the firmware to the device in on single, long transfer. Not often compatible with OS's.
+        FWDL_UPDATE_MODE_TEMP, //!< Specifies downloading for "temporary use". This is obsolete in modern standards. Not recommended for use.
+        FWDL_UPDATE_MODE_SEGMENTED, //!< Specifies downloading the firmware in segments rather than a single long transfer. The final segment will activate the firmware immediately.
+        FWDL_UPDATE_MODE_DEFERRED, //!< Specifies download the firmware in segments but does NOT activate it. Must be activated with a command or other specified action from the standard.
+        //!< ATA and SCSI will activate with the activate command or a power cycle of the device. NVMe requires a specific commit action to activate.
+        FWDL_UPDATE_MODE_DEFERRED_SELECT_ACTIVATE, //!< SAS Only! If this is used on ATA, the activation event can only be
+                                                   //!< a power cycle. This is treated exactly the same as above on ATA.
+        FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE,   //!< not exactly the same as "segmented" but similar behavior. More
+                                                   //!< appropriate for Win10+ updates using the Windows API.
+        /* insert new modes here before automatic! */
+        FWDL_UPDATE_MODE_AUTOMATIC = 0xFF //!< Automatically selects the best possible mode for the firmware update using device and OS properties.
     } eFirmwareUpdateMode;
 
 //! \def FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO
@@ -47,156 +52,195 @@ extern "C"
 #define FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO (0)
 
 //! \def DEFAULT_FWDL_SEGMENT_SIZE
-//! \brief the default segment size used if \a FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO
-//! is specified. This is 32k per segment.
+//! \brief Historically the default segment size used when \a FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO was
+//! specified (64 x 512B = 32k per segment).
+//! \deprecated No longer referenced by the library - automatic size selection now computes a
+//! device/OS-compliant transfer size. Retained only for external callers that still use it.
 #define DEFAULT_FWDL_SEGMENT_SIZE    (64)
 
-#define FIRMWARE_UPDATE_DATA_VERSION 3
+//! \def FIRMWARE_UPDATE_DATA_VERSION
+//! \brief The current version of the firmware update data structure.
+#define FIRMWARE_UPDATE_DATA_VERSION 4
 
+    //! \brief The input structure for \a firmware_Download function. This specifies all necessary parameters to
+    //! complete a firmware update.
+    //! \note This structure is versioned, and the \a version field must be set to \a FIRMWARE_UPDATE_DATA_VERSION.
+    //! \note The \a size field must be set to \a sizeof(firmwareUpdateData).
     typedef struct s_firmwareUpdateData
     {
-        size_t              size;        // set to sizeof(firmwareUpdateData)
-        uint32_t            version;     // set to FIRMWARE_UPDATE_DATA_VERSION
-        eFirmwareUpdateMode dlMode;      // Use mode in new enum above. Should be backwards compatible, but recommend
-                                         // migrating to this new one instead!
-        uint16_t            segmentSize; // size of segments to use when doing segmented. If 0, will use 64.
-        uint8_t* M_NULLABLE firmwareFileMem; // pointer to the firmware file read into memory to send to the drive.
-        uint32_t firmwareMemoryLength;       // length of the memory the firmware file was read into. This should be a
-                                             // multiple of 512B sizes...
-        uint64_t avgSegmentDlTime;           // stores the average segment time for the download
-        uint64_t activateFWTime; // stores the amount of time it took to issue the last segment and activate the new
-                                 // code (on segmented). On deferred this is only the time to activate.
+        size_t              size;        //!< set to sizeof(firmwareUpdateData)
+        uint32_t            version;     //!< set to FIRMWARE_UPDATE_DATA_VERSION
+        eFirmwareUpdateMode dlMode;      //!< The download mode to use for the firmware update. See
+                                         //!< eFirmwareUpdateMode. \since V3 (V1/V2 structures used the legacy
+                                         //!< eDownloadMode enum, which is translated before processing.)
+        uint16_t            segmentSize; //!< \deprecated Size of segments to use when doing segmented, in 512B
+                                         //!< blocks. If 0, the transfer size will be auto-selected from the
+                                         //!< supported modes. Recommend using \a segmentSizeBytes instead.
+        uint8_t* M_NULLABLE firmwareFileMem; //!< pointer to the firmware file read into memory to send to the drive.
+        uint32_t firmwareMemoryLength;       //!< length of the memory the firmware file was read into. This should be a
+                                             //!< multiple of the drive's reported offset boundary. Typically 512 or 4K bytes.
+        uint64_t avgSegmentDlTime;           //!< stores the average segment time for the download on completion
+        uint64_t activateFWTime; //!< stores the amount of time it took to issue the last segment and activate the new
+                                 //!< code (on segmented). On deferred this is only the time to activate.
         union
         {
-            uint8_t firmwareSlot; // NVMe
-            uint8_t bufferID;     // SCSI
+            uint8_t firmwareSlot; //!< NVMe firmware slot to update to. 0 means the device will select the slot. Value must be within number of supported firmware slots on the device.
+            uint8_t bufferID;     //!< SCSI bufferID to specify during the update. Typically set to 0 unless attempting to specify a firmware on a translated NVMe device.
         };
-        bool existingFirmwareImage; // set to true means you are activating an existing firmware image in the specified
-                                    // slot. - NVMe only
-        bool ignoreStatusOfFinalSegment; // This is a legacy compatibility option. Some old drives do not return status
-                                         // on the last segment, but the download is successful and this ignores the
-                                         // failing status from the OS and reports SUCCESS when set to true.
-        bool    forceCommitActionValid;  // NVMe only.
-        uint8_t forceCommitAction;       // NVMe only. forceCommitActionValid must be true to use this.
-        bool    disableResetAfterCommit; // NVMe only.
+        bool existingFirmwareImage; //!< set to true means you are activating an existing firmware image in the specified
+                                    //!< slot. - NVMe only
+        bool ignoreStatusOfFinalSegment; //!< This is a legacy compatibility option. Some old drives do not return status
+                                         //!< on the last segment, but the download is successful and this ignores the
+                                         //!< failing status from the OS and reports SUCCESS when set to true.
+        bool    forceCommitActionValid;  //!< NVMe only. Set to true when \a forceCommitAction is to be used to
+                                         //!< override behavior. \since V2
+        uint8_t forceCommitAction; //!< NVMe only. forceCommitActionValid must be true to use this. Must
+                                   //!< match the NVMe specification for the action and must be supported by
+                                   //!< the device. \since V2
+        bool    disableResetAfterCommit; //!< NVMe only. Set to true to prevent this software from performing
+                                         //!< a reset after the commit. Note: Only applicable to OS's where
+                                         //!< this is controllable. Not controllable in Windows and possibly
+                                         //!< others. \since V2
+        uint32_t segmentSizeBytes; //!< Segment/transfer size in bytes. 0 = auto-select from the supported
+                                   //!< modes. Authoritative for V4 consumers of the new library; use
+                                   //!< set_firmwareUpdateSegmentSize() so the legacy segmentSize field is kept
+                                   //!< in sync for older libraries (which ignore this field and read
+                                   //!< segmentSize). \since V4
     } firmwareUpdateData;
-    //-----------------------------------------------------------------------------
-    //
-    //  firmware_Download()
-    //
-    //! \brief   Description:  This function takes a device handle, a download mode, and a file pointer and download the
-    //! file to the device specified
-    //
-    //  Entry:
-    //!   \param[in] device = file descriptor
-    //!   \param[in] options = pointer to struct with all the needed options for sending a firmware download
-    //!
-    //  Exit:
-    //!   \return SUCCESS on successful completion, FAILURE = fail
-    //
-    //-----------------------------------------------------------------------------
+
+    //! \brief This function takes a tDevice with a \a firmwareUpdateData structure that specifies how to
+    //! perform the firmware update. See the \a firmwareUpdateData structure for details on the update parameters.
+    //! \param[in] device = file descriptor
+    //! \param[in,out] options = pointer to struct with all the needed options for sending a firmware download.
+    //! Updated on completion with the actual segment size used and timing information.
+    //! \retval SUCCESS on successful completion
+    //! \retval FAILURE is failed to update firmware or a command segment failed to issue
+    //! \retval NOT_SUPPORTED firmware update is not supported on the device or the device reported the firmware is incompatible.
     M_PARAM_RO(1)
     M_PARAM_RW(2)
     OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL      device,
                                                            firmwareUpdateData* M_NONNULL options);
 
-    // See extended inquiry VPD page in SPC spec for details
+    //! \brief SCSI microcode activation enumeration according to SPC's Extended Inquiry Data VPD page
+    //! \details This field defines how a device server activates microcode and establishes a unit attention
+    //! condition during the processing of a Write Buffer command (10B/16B) with download mode set to
+    //! 05h (full + activate) or 07h (segmented + activate).
     typedef enum eSCSIMicrocodeActivationEnum
     {
-        SCSI_MICROCODE_ACTIVATE_NOT_INDICATED             = 0,
-        SCSI_MICROCODE_ACTIVATE_BEFORE_COMMAND_COMPLETION = 1,
-        SCSI_MICROCODE_ACTIVATE_AFTER_EVENT               = 2,
-        SCSI_MICROCODE_ACTIVATE_RESERVED                  = 3
+        SCSI_MICROCODE_ACTIVATE_NOT_INDICATED             = 0, //!< The device does not indicate how it handles microcode activation
+        SCSI_MICROCODE_ACTIVATE_BEFORE_COMMAND_COMPLETION = 1, //!< The device activates microcode before completing the final write buffer command
+        SCSI_MICROCODE_ACTIVATE_AFTER_EVENT               = 2, //!< The device activates microcode after a vendor specific event, power on event, or hard reset event
+        SCSI_MICROCODE_ACTIVATE_RESERVED                  = 3  //!< This value is currently reserved for future use.
     } SCSIMicrocodeActivation;
 
+    enum {
+        FIRMWARE_SLOT_REVISION_LEN = 9 //!< Length of the firmware slot revision string, including the null terminator
+    };
+
+    //! \brief Structure to hold firmware slot revision string and keep things simpler to access.
     typedef struct s_firmwareSlotRevision
     {
-        char revision[9]; // 8 characters and a null terminator - TJE
+        char revision[FIRMWARE_SLOT_REVISION_LEN];
     } firmwareSlotRevision;
 
+    enum {
+        MAXIMUM_FIRMWARE_SLOTS = 7 //!< Maximum number of firmware slots supported. This comes from the NVMe specification. SAS/SATA is 1 slot only.
+    };
+
+    //! \brief Structure to hold firmware slot information and related flags.
+    //! \details This contains various information about the firmware slots on a device. This is based off of fields from the
+    //! NVMe specifications. Some fields may not be applicable to SAS or SATA devices.
+    //! \note If firmware slot info changes, the supported modes data structure below must change version and size since
+    //! this is only used in there right now-TJE
     typedef struct s_firmwareSlotInfo
     {
-        bool                 firmwareSlotInfoValid; // must be true to be valid
-        bool                 slot1ReadOnly;
-        bool                 activateWithoutAResetSupported;
-        uint8_t              numberOfSlots;         // from identify
-        uint8_t              activeSlot;            // from firmware log page
-        uint8_t              nextSlotToBeActivated; // only valid if non-zero
-        firmwareSlotRevision slotRevisionInfo[7]; // up to 7 slots supported in NVMe spec. (I figured this would be more
-                                                  // readable than a 2 dimensional array - TJE)
+        bool                 firmwareSlotInfoValid; //!< must be true to be valid
+        bool                 slot1ReadOnly; //!< indicates if slot 1 is read-only
+        bool                 activateWithoutAResetSupported; //!< indicates if activation without a reset is supported
+        uint8_t              numberOfSlots;         //!< from NVMe identify. Dictates how many of the \a slotRevisionInfo entries are valid/should be parsed as well.
+        uint8_t              activeSlot;            //!< from NVMe firmware log page.
+        uint8_t              nextSlotToBeActivated; //!< from the NVMe firmware log page, only valid if non-zero
+        firmwareSlotRevision slotRevisionInfo[MAXIMUM_FIRMWARE_SLOTS]; //!< Firmware slot revision strings reported by the device. While 7 is a specification maximum, check \a numberOfSlots for device's actual maximum.
     } firmwareSlotInfo;
-    // NOTE: If firmware slot info changes, the supported modes data structure below must change version and size since
-    // this is only used in there right now-TJE
 
-#define SUPPORTED_FWDL_MODES_VERSION 2
+//! \def SUPPORTED_FWDL_MODES_VERSION
+//! \brief Version number for the supported download modes structure.
+#define SUPPORTED_FWDL_MODES_VERSION 3
 
+    //! \brief Structure representing the supported download modes by a device.
+    //! \details This structure is versioned for compatibility. The \a version field should be set to \a SUPPORTED_FWDL_MODES_VERSION and the \a size field should be set to sizeof(supportedDLModes).
     typedef struct s_supportedDLModes
     {
-        size_t   size;                   // set to sizeof(supportedDLModes)
-        uint32_t version;                // set to SUPPORTED_FWDL_MODES_VERSION
-        bool downloadMicrocodeSupported; // should always be true unless it's a super old drive that doesn't support a
-                                         // download command
-        bool     fullBuffer;
-        bool     segmented;
-        bool     deferred;                 // includes activate command (mode Eh only!)
-        bool     deferredSelectActivation; // SAS Only! (mode Dh)
-        bool     seagateDeferredPowerCycleActivate;
-        bool     firmwareDownloadDMACommandSupported;
-        bool     scsiInfoPossiblyIncomplete;
-        bool     deferredPowerCycleActivationSupported;     // SATA will always set this to true!
-        bool     deferredHardResetActivationSupported;      // SAS only
-        bool     deferredVendorSpecificActivationSupported; // SAS only
-        uint32_t minSegmentSize; // in 512B blocks...May not be accurate for SAS Value of 0 means there is no minumum
-        uint32_t
-            maxSegmentSize; // in 512B blocks...May not be accurate for SAS. Value of all F's means there is no maximum
-        uint16_t recommendedSegmentSize;     // in 512B blocks...check SAS
-        uint8_t  driveOffsetBoundary;        // this is 2^<value>
-        uint32_t driveOffsetBoundaryInBytes; // This is the bytes value from the PO2 calculation in the comment above.
-        eFirmwareUpdateMode     recommendedDownloadMode;
-        SCSIMicrocodeActivation codeActivation; // SAS Only
-        eMLU multipleLogicalUnitsAffected;      // This will only be set for multi-lun devices. NVMe will set this since
-                                                // firmware affects all namespaces on the controller
-        firmwareSlotInfo firmwareSlotInfo; // Basically NVMe only at this point since such a concept doesn't exist for
-                                           // ATA or SCSI at this time - TJE
+        size_t   size;                   //!< set to sizeof(supportedDLModes)
+        uint32_t version;                //!< set to SUPPORTED_FWDL_MODES_VERSION
+        bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports updating firmware. Only likely false on really old SCSI or ATA drives.
+        bool     fullBuffer; //!< Specifies that the full image download in a single command is supported. Equivalent to \a FWDL_UPDATE_MODE_FULL
+        bool     segmented; //!< Specifies that the segmented image download is supported. Equivalent to \a FWDL_UPDATE_MODE_SEGMENTED
+        bool     deferred;  //!< Specifies that deferred download mode and the activate command is supported. Equivalent to \a FWDL_UPDATE_MODE_DEFERRED and \a FWDL_UPDATE_MODE_ACTIVATE
+        bool     deferredSelectActivation; //!< SAS Only! Specifies that deferred activation mode is supported where activation events are configurable. (mode Dh in SPC)
+        bool     seagateDeferredPowerCycleActivate; //!< Seagate-specific deferred power cycle activation support. This is for pre-ACS-3 devices with certain firmwares that supported \a FWDL_UPDATE_MODE_SEGMENTED as a deferred download where the only activation event is a power cycle.
+        bool     firmwareDownloadDMACommandSupported; //!< Indicates if the firmware download DMA command is supported. Applicable to ATA only.
+        bool     scsiInfoPossiblyIncomplete; //!< Indicates if the SCSI information may be incomplete. This may happen on older SCSI/SAS devices where it is not possible to absolutely confirm the supported modes of downloading firmware through standardized means and Vendor specific data is required to complete the support list with accuracy.
+        bool     deferredPowerCycleActivationSupported;     //!< Indicates if deferred power cycle activation is supported. SATA will always set this to true.
+        bool     deferredHardResetActivationSupported;      //!< Indicates if deferred hard reset activation is supported. SAS only.
+        bool     deferredVendorSpecificActivationSupported; //!< Indicates if deferred vendor-specific activation is supported. SAS only.
+        uint32_t minSegmentSize; //!< \deprecated Use minSegmentSizeBytes instead. Minimum segment size in
+                                   //!< 512B blocks. May not be accurate for SAS. Value of 0 means no minimum.
+        uint32_t maxSegmentSize; //!< \deprecated Use maxSegmentSizeBytes instead. Maximum segment size in
+                                   //!< 512B blocks. May not be accurate for SAS. All F's means no maximum.
+        uint16_t recommendedSegmentSize;     //!< \deprecated Use recommendedTransferSizeBytes instead (V3).
+                                              //!< Recommended segment size in 512B blocks. Check SAS.
+        uint8_t  driveOffsetBoundary;        //!< Drive offset boundary. This is 2^<value>.
+        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. This is the bytes value from the power-of-2 calculation in the comment above.
+        eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode for this device
+                                                         //!< and the OS currently in use. \since V2 (V1 used the
+                                                         //!< legacy eDownloadMode enum)
+        SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles the activation
+                                                 //!< of new microcode on FULL and Segmented modes.
+        eMLU multipleLogicalUnitsAffected;      //! This will only be set for multi-lun devices (SAS). NVMe will set this since firmware updates affect all namespaces on the controller
+        firmwareSlotInfo firmwareSlotInfo; //! NVMe firmware slot info. This may be unused on SAS/SATA or populate only a couple fields since these interfaces do not support multiple firmware slots.
+        bool writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command (64-bit offsets)
+                                     //!< is supported for firmware updates. This allows for much larger firmware
+                                     //!< images than the 10-byte version of the command. \since V3
+        // V3: byte-valued limits. Authoritative for V3 and later. The block-unit fields above are obsolete for V3+
+        // consumers and are kept only for backwards compatibility - and their legacy interpretation ("in 512B
+        // blocks") was only ever correct for ATA and NVMe. The SCSI discovery paths historically wrote raw byte
+        // values into them.
+        uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum. \since V3
+        uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum. \since V3
+        uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not determinable. \since V3
     } supportedDLModes, *ptrSupportedDLModes;
 
-    //-----------------------------------------------------------------------------
-    //
-    //  get_Supported_FWDL_Modes(const tDevice *device, ptrSupportedDLModes supportedModes)
-    //
-    //! \brief   Description:  This function will print out the supported firmware information reported by the drive.
-    //!          Note: For SAS, this may not be accurate on older products that don't support the "report supported
-    //!          operations" command or do not return very good information on the supported "write buffer" modes as
-    //!          allowed in newer specifications.
-    //
-    //  Entry:
-    //!   \param[in] device = file descriptor
-    //!   \param[in] supportedModes = pointer to a supported DL modes structure that will be filled in with valid
-    //!   information
-    //!
-    //  Exit:
-    //!   \return SUCCESS on successful completion, FAILURE = fail
-    //
-    //-----------------------------------------------------------------------------
+    //! \brief Sets the firmware download segment/transfer size on a version 4
+    //! firmwareUpdateData structure, updating BOTH the new segmentSizeBytes field (authoritative
+    //! for V4) and the legacy segmentSize field (in 512B blocks), so older libraries that only
+    //! read segmentSize still honor the requested size when handed a V4 structure.
+    //! \param[in,out] options = pointer to a version 4 firmwareUpdateData structure
+    //! \param[in] segmentSizeBytes = segment/transfer size in bytes (e.g., 65536), or
+    //! FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO / 0 to let supported mode discovery auto-select a size
+    M_PARAM_RW(1)
+    OPENSEA_OPERATIONS_API void set_firmwareUpdateSegmentSize(firmwareUpdateData* M_NONNULL options,
+                                                              uint32_t             segmentSizeBytes);
+
+    //! \brief This function will print out the supported firmware information reported by the drive.
+    //! \note For SAS/SCSI, this may not be accurate on older products that don't support the "report supported
+    //! operation codes" command or do not return very good information on the supported "write buffer" modes as
+    //! allowed in newer specifications on the extended inquiry VPD page.
+    //! \param[in] device tDevice to query
+    //! \param[in] supportedModes pointer to a \a supportedDLModes structure that will be filled in with valid
+    //! information if this function completes successfully.
+    //! \retval SUCCESS on successful completion
+    //! \retval FAILURE on failure
+    //! \retval NOT_SUPPORTED if the device does not support getting this information
     M_PARAM_RO(1)
     M_PARAM_RW(2)
     OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
                                                                   ptrSupportedDLModes M_NONNULL supportedModes);
 
-    //-----------------------------------------------------------------------------
-    //
-    //  show_Supported_FWDL_Modes(const tDevice *device, ptrSupportedDLModes supportedModes)
-    //
-    //! \brief   Description:  This function will print out the supported firmware information reported by the drive.
-    //
-    //  Entry:
-    //!   \param[in] device = file descriptor
-    //!   \param[in] supportedModes = pointer to a supported DL modes structure that has been filled in with valid
-    //!   information
-    //!
-    //  Exit:
-    //
-    //-----------------------------------------------------------------------------
+    //! \brief This function will print out the supported firmware information reported by the drive to stdout.
+    //! \param[in] device tDevice used for the support query
+    //! \param[in] supportedModes pointer to a \a supportedDLModes structure that has been filled in with valid
+    //! information by the get_Supported_FWDL_Modes function.
     M_PARAM_RO(1)
     M_PARAM_RO(2)
     OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
@@ -220,22 +264,13 @@ extern "C"
                                                       supportedDLModes         fwdlSupport,
                                                       uint32_t                 microcodelength);
 
-    //-----------------------------------------------------------------------------
-    //
-    //  get_fwdl_segment_size()
-    //
-    //! \brief   Description:  This function takes a device handle, requestedSize, and fwdlSupport, and finds the
-    //! firmware download segment size
-    //
-    //  Entry:
-    //!   \param[in] device = file descriptor
-    //!   \param[in] requestedSize = request size
-    //!   \param[in] supportedModes = supported DL modes structure that will be filled in with valid
-    //!
-    //  Exit:
-    //!   \return SUCCESS on successful completion, FAILURE = fail
-    //
-    //-----------------------------------------------------------------------------
+    //! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
+    //! firmware download segment size that should work best with the given input values on this specific device.
+    //! \param[in] device = tDevice used for the segment size query
+    //! \param[in] requestedSize = requested transfer size in 512B blocks. If non-zero, this value is returned
+    //! as-is (i.e., an override of auto-detection). If 0, the size is auto-selected from the supported modes.
+    //! \param[in] fwdlSupport = supported DL modes structure with valid info for the device
+    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements.
     M_PARAM_RO(1)
     OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size(const tDevice* M_NONNULL device,
                                                           uint16_t                 requestedSize,
