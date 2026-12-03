@@ -1166,10 +1166,14 @@ static eReturnValues scsi_get_Depopulate_Progress(const tDevice* M_NONNULL devic
         {
             *depopStatus = DEPOP_REPOP_FAILED;
         }
+        else if (senseFields.scsiStatusCodes.senseKey == 0 && senseFields.scsiStatusCodes.asc == 0 &&
+                 senseFields.scsiStatusCodes.ascq == 0)
+        {
+            *depopStatus = DEPOP_NOT_IN_PROGRESS;
+        }
         else
         {
-            // nothing to report.
-            ret = NOT_SUPPORTED;
+            ret = UNKNOWN;
         }
     }
     else
@@ -1590,8 +1594,12 @@ M_PARAM_RO(2) static eReturnValues poll_Depop_Progress(const tDevice* M_NONNULL 
             break;
         case DEPOP_INVALID_FIELD:
         case DEPOP_MICROCODE_NEEDS_ACTIVATION:
-        default:
             ret = UNKNOWN;
+            break;
+        case DEPOP_IN_PROGRESS:
+        case DEPOP_REPOP_IN_PROGRESS:
+            // should not happen but handling it here just in case and to keep the enum complete
+            ret = IN_PROGRESS;
             break;
         }
     }
