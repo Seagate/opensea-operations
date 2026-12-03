@@ -7577,7 +7577,7 @@ static eReturnValues get_SCSI_Report_Op_Codes_Data(const tDevice* M_NONNULL     
                 // change the device type to scsi before we enter here! Doing this so that --satinfo is correct!
                 const eDriveType tempDevType                          = get_Device_DriveType(device);
                 M_CONST_CAST(tDevice*, device)->drive_info.drive_type = SCSI_DRIVE;
-                if (SUCCESS == get_Supported_FWDL_Modes(device, &supportedDLModes))
+                if (SUCCESS == get_Supported_FWDL_Modes_V2(device, &supportedDLModes))
                 {
                     driveInfo->fwdlSupport.downloadSupported  = supportedDLModes.downloadMicrocodeSupported;
                     driveInfo->fwdlSupport.segmentedSupported = supportedDLModes.segmented;
