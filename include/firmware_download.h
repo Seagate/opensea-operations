@@ -42,6 +42,7 @@ extern "C"
                                                    //!< a power cycle. This is treated exactly the same as above on ATA.
         FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE,   //!< not exactly the same as "segmented" but similar behavior. More
                                                    //!< appropriate for Win10+ updates using the Windows API.
+        // FWDL_UPDATE_MODE_TEMP_SEGMENTED, //!< Specifies downloading the firmware for temporary use in segments rather than a single long transfer like \a FWDL_UPDATE_MODE_TEMP.
         /* insert new modes here before automatic! */
         FWDL_UPDATE_MODE_AUTOMATIC = 0xFF //!< Automatically selects the best possible mode for the firmware update using device and OS properties.
     } eFirmwareUpdateMode;
@@ -164,52 +165,120 @@ extern "C"
     } firmwareSlotInfo;
 
 //! \def SUPPORTED_FWDL_MODES_VERSION
-//! \brief Version number for the supported download modes structure.
-#define SUPPORTED_FWDL_MODES_VERSION 3
+//! \brief Highest legacy/frozen version number for the supported download modes structures
+//! (\a supportedDLModes: versions 1 and 2 are byte-identical). Deprecated by-value callers
+//! may set either in their \a version field. The current layout uses
+//! \a FWDL_MODES_SUPPORTED_VERSION instead.
+#define SUPPORTED_FWDL_MODES_VERSION 2
 
-    //! \brief Structure representing the supported download modes by a device.
-    //! \details This structure is versioned for compatibility. The \a version field should be set to \a SUPPORTED_FWDL_MODES_VERSION and the \a size field should be set to sizeof(supportedDLModes).
+    //! \brief Structure representing the supported download modes by a device, as of version 2.
+    //! \details This layout is FROZEN for ABI compatibility: the legacy by-value segment size
+    //! selectors take this exact layout so that already-compiled callers keep a compatible
+    //! argument size even though the current structure has grown.
+    //! \deprecated Do not use. New code should use the current \a fwdlSupportedModes (
+    //! FWDL_MODES_SUPPORTED_VERSION) structure with the pointer-based _V2 selectors.
+    //! \note No compiler deprecation attribute here: MSVC C does not support one on types.
     typedef struct s_supportedDLModes
     {
         size_t   size;                   //!< set to sizeof(supportedDLModes)
-        uint32_t version;                //!< set to SUPPORTED_FWDL_MODES_VERSION
+        uint32_t version;                //!< set to 1 or 2 (SUPPORTED_FWDL_MODES_VERSION_V1 / V2)
+        bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports
+                                         //!< updating firmware.
+        bool     fullBuffer; //!< Specifies that the full image download in a single command is
+                             //!< supported.
+        bool     segmented; //!< Specifies that the segmented image download is supported.
+        bool     deferred;  //!< Specifies that deferred download mode and the activate command
+                             //!< is supported.
+        bool     deferredSelectActivation; //!< SAS Only! Specifies that deferred activation mode
+                                            //!< is supported where activation events are
+                                            //!< configurable. (mode Dh in SPC)
+        bool     seagateDeferredPowerCycleActivate; //!< Seagate-specific deferred power cycle
+                                                    //!< activation support.
+        bool     firmwareDownloadDMACommandSupported; //!< Indicates if the firmware download DMA
+                                                      //!< command is supported. ATA only.
+        bool     scsiInfoPossiblyIncomplete; //!< Indicates if the SCSI information may be
+                                              //!< incomplete.
+        bool     deferredPowerCycleActivationSupported;     //!< Deferred power cycle activation
+                                                            //!< is supported.
+        bool     deferredHardResetActivationSupported;      //!< Deferred hard reset activation is
+                                                            //!< supported. SAS only.
+        bool     deferredVendorSpecificActivationSupported; //!< Deferred vendor specific
+                                                            //!< activation is supported. SAS only.
+        uint32_t minSegmentSize; //!< \deprecated Minimum segment size in 512B blocks. May not be
+                                   //!< accurate for SAS. Value of 0 means no minimum.
+        uint32_t maxSegmentSize; //!< \deprecated Maximum segment size in 512B blocks. May not be
+                                   //!< accurate for SAS. All F's means no maximum.
+        uint16_t recommendedSegmentSize; //!< \deprecated Recommended segment size in 512B
+                                          //!< blocks. Check SAS.
+        uint8_t  driveOffsetBoundary;    //!< Drive offset boundary. This is 2^<value>.
+        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes.
+        eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode
+                                                         //!< for this device and the OS currently
+                                                         //!< in use.
+        SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles
+                                                 //!< the activation of new microcode.
+        eMLU multipleLogicalUnitsAffected; //! This will only be set for multi-lun devices (SAS)
+                                            //! and NVMe.
+        firmwareSlotInfo      firmwareSlotInfo; //! NVMe firmware slot info.
+    } supportedDLModes, *ptrSupportedDLModes;
+
+//! \def FWDL_MODES_SUPPORTED_VERSION
+//! \brief Version number for the current supported download modes structure
+//! (\a fwdlSupportedModes), on its own version line independent of the legacy
+//! \a SUPPORTED_FWDL_MODES_VERSION. The value is carried in the structure's \a version field;
+//! \a size is the primary layout discriminator, since version numbers overlap with the
+//! frozen legacy layouts.
+#define FWDL_MODES_SUPPORTED_VERSION 1
+
+
+    //! \brief Structure representing the supported download modes by a device.
+    //! \details Current-layout replacement for the removed \a supportedDLModes typedef. The structure is
+    //! versioned purely through its \a version and \a size fields; the type name carries no version
+    //! suffix so a future rework never collides with a stale number. Segment size limits are byte-valued
+    //! only - the legacy 512B block-unit fields from the older layouts are gone, and legacy (frozen)
+    //! structures are translated to this layout by the library at every public entry point.
+    //! \note The \a version field must be \a FWDL_MODES_SUPPORTED_VERSION and \a size must be
+    //! sizeof(fwdlSupportedModes).
+    typedef struct s_fwdlSupportedModes
+    {
+        size_t   size;                   //!< set to sizeof(fwdlSupportedModes)
+        uint32_t version;                //!< set to FWDL_MODES_SUPPORTED_VERSION
         bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports updating firmware. Only likely false on really old SCSI or ATA drives.
         bool     fullBuffer; //!< Specifies that the full image download in a single command is supported. Equivalent to \a FWDL_UPDATE_MODE_FULL
+        bool     temporaryFullBuffer; //!< Specifies that a "temporary" full (do not save) firmware download is
+                                      //!< supported. SAS only - from the microcode download modes (DMS) bit
+                                      //!< field in the extended inquiry data page; always false elsewhere.
         bool     segmented; //!< Specifies that the segmented image download is supported. Equivalent to \a FWDL_UPDATE_MODE_SEGMENTED
-        bool     deferred;  //!< Specifies that deferred download mode and the activate command is supported. Equivalent to \a FWDL_UPDATE_MODE_DEFERRED and \a FWDL_UPDATE_MODE_ACTIVATE
+        bool     temporarySegmented; //!< Specifies that a "temporary" segmented (do not save) firmware download
+                                     //!< is supported. SAS only - from the DMS bit field in the extended
+                                     //!< inquiry data page; always false elsewhere.
+        bool     deferred;  //!< Specifies that deferred download mode is supported. Equivalent to \a FWDL_UPDATE_MODE_DEFERRED
         bool     deferredSelectActivation; //!< SAS Only! Specifies that deferred activation mode is supported where activation events are configurable. (mode Dh in SPC)
+        bool     activateDeferred; //!< Specifies that an explicit activation of previously saved (deferred)
+                                   //!< code is supported. SAS: from the DMS bit field in the extended
+                                   //!< inquiry data page (defaults to true when deferred modes are reported).
+                                   //!< SATA and NVMe: always true. Fallback lookups may adjust it.
         bool     seagateDeferredPowerCycleActivate; //!< Seagate-specific deferred power cycle activation support. This is for pre-ACS-3 devices with certain firmwares that supported \a FWDL_UPDATE_MODE_SEGMENTED as a deferred download where the only activation event is a power cycle.
         bool     firmwareDownloadDMACommandSupported; //!< Indicates if the firmware download DMA command is supported. Applicable to ATA only.
         bool     scsiInfoPossiblyIncomplete; //!< Indicates if the SCSI information may be incomplete. This may happen on older SCSI/SAS devices where it is not possible to absolutely confirm the supported modes of downloading firmware through standardized means and Vendor specific data is required to complete the support list with accuracy.
         bool     deferredPowerCycleActivationSupported;     //!< Indicates if deferred power cycle activation is supported. SATA will always set this to true.
         bool     deferredHardResetActivationSupported;      //!< Indicates if deferred hard reset activation is supported. SAS only.
         bool     deferredVendorSpecificActivationSupported; //!< Indicates if deferred vendor-specific activation is supported. SAS only.
-        uint32_t minSegmentSize; //!< \deprecated Use minSegmentSizeBytes instead. Minimum segment size in
-                                   //!< 512B blocks. May not be accurate for SAS. Value of 0 means no minimum.
-        uint32_t maxSegmentSize; //!< \deprecated Use maxSegmentSizeBytes instead. Maximum segment size in
-                                   //!< 512B blocks. May not be accurate for SAS. All F's means no maximum.
-        uint16_t recommendedSegmentSize;     //!< \deprecated Use recommendedTransferSizeBytes instead (V3).
-                                              //!< Recommended segment size in 512B blocks. Check SAS.
-        uint8_t  driveOffsetBoundary;        //!< Drive offset boundary. This is 2^<value>.
-        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. This is the bytes value from the power-of-2 calculation in the comment above.
+        bool     writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command (64-bit offsets)
+                                          //!< is supported for firmware updates. This allows for much larger firmware
+                                          //!< images than the 10-byte version of the command.
+        uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum.
+        uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum.
+        uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not determinable.
+        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. Segment offsets and sizes must
+                                              //!< be multiples of this value.
         eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode for this device
-                                                         //!< and the OS currently in use. \since V2 (V1 used the
-                                                         //!< legacy eDownloadMode enum)
+                                                         //!< and the OS currently in use.
         SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles the activation
                                                  //!< of new microcode on FULL and Segmented modes.
         eMLU multipleLogicalUnitsAffected;      //! This will only be set for multi-lun devices (SAS). NVMe will set this since firmware updates affect all namespaces on the controller
         firmwareSlotInfo firmwareSlotInfo; //! NVMe firmware slot info. This may be unused on SAS/SATA or populate only a couple fields since these interfaces do not support multiple firmware slots.
-        bool writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command (64-bit offsets)
-                                     //!< is supported for firmware updates. This allows for much larger firmware
-                                     //!< images than the 10-byte version of the command. \since V3
-        // V3: byte-valued limits. Authoritative for V3 and later. The block-unit fields above are obsolete for V3+
-        // consumers and are kept only for backwards compatibility - and their legacy interpretation ("in 512B
-        // blocks") was only ever correct for ATA and NVMe. The SCSI discovery paths historically wrote raw byte
-        // values into them.
-        uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum. \since V3
-        uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum. \since V3
-        uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not determinable. \since V3
-    } supportedDLModes, *ptrSupportedDLModes;
+    } fwdlSupportedModes, *ptrFwdlSupportedModes;
 
     //! \brief Sets the firmware download segment/transfer size on a version 4
     //! firmwareUpdateData structure, updating BOTH the new segmentSizeBytes field (authoritative
@@ -227,24 +296,26 @@ extern "C"
     //! operation codes" command or do not return very good information on the supported "write buffer" modes as
     //! allowed in newer specifications on the extended inquiry VPD page.
     //! \param[in] device tDevice to query
-    //! \param[in] supportedModes pointer to a \a supportedDLModes structure that will be filled in with valid
-    //! information if this function completes successfully.
+    //! \param[in] supportedModes pointer to a \a fwdlSupportedModes structure that will be filled in with valid
+    //! information if this function completes successfully. Frozen version 1 and 2 structures are
+    //! still accepted and are translated from the current layout before return.
     //! \retval SUCCESS on successful completion
     //! \retval FAILURE on failure
     //! \retval NOT_SUPPORTED if the device does not support getting this information
     M_PARAM_RO(1)
     M_PARAM_RW(2)
     OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                                  ptrSupportedDLModes M_NONNULL supportedModes);
+                                                                  ptrFwdlSupportedModes M_NONNULL supportedModes);
 
     //! \brief This function will print out the supported firmware information reported by the drive to stdout.
     //! \param[in] device tDevice used for the support query
-    //! \param[in] supportedModes pointer to a \a supportedDLModes structure that has been filled in with valid
-    //! information by the get_Supported_FWDL_Modes function.
+    //! \param[in] supportedModes pointer to a supported download modes structure (current
+    //! \a fwdlSupportedModes layout, or frozen version 1/2 layouts, which are translated
+    //! internally) that has been filled in with valid information.
     M_PARAM_RO(1)
     M_PARAM_RO(2)
     OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                          ptrSupportedDLModes M_NONNULL supportedModes);
+                                                          ptrFwdlSupportedModes M_NONNULL supportedModes);
 
     //! \brief Calculates the appropriate transfer size for segmented and deferred download modes
     //! \details Uses what the device reports as well as the OS and driver to attempt to choose a
@@ -258,23 +329,79 @@ extern "C"
     //! \param[in] microcodelength = the total length of the microcode to be downloaded in bytes
     //! \return the calculated transfer size in bytes. 0 is returned if it is not possible to meet device and OS
     //! requirements for the update.
+    //! \deprecated Legacy ABI: \a fwdlSupport is passed by value and the parameter is frozen at the
+    //! version 2 layout so already-compiled callers keep a compatible argument size. Use
+    //! get_fwdl_segment_size_for_microcode_V2() instead.
+    M_DEPRECATED_REASON("Legacy ABI: fwdlSupport is passed by value in the frozen version 2 layout; use get_fwdl_segment_size_for_microcode_V2() instead.")
     M_PARAM_RO(1)
     OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode(const tDevice* M_NONNULL device,
                                                       uint32_t                 requestedSize,
                                                       supportedDLModes         fwdlSupport,
                                                       uint32_t                 microcodelength);
 
+    //! \brief Calculates the appropriate transfer size for segmented and deferred download modes.
+    //! \details Pointer-based replacement for get_fwdl_segment_size_for_microcode(). The supported
+    //! modes are passed by pointer, so the current \a fwdlSupportedModes layout and the frozen
+    //! version 1 and 2 layouts are all accepted based on their \a size and \a version fields (the
+    //! parameter is declared as a \a ptrFwdlSupportedModes pointer; \a size is the primary layout
+    //! discriminator, with \a version as a secondary check since version numbers overlap between
+    //! the current layout and the frozen legacy version 1). The \c _V2 suffix marks the second
+    //! generation of this function (pointer-based, any supported layout) - it is not a
+    //! supported-modes structure version.
+    //! \param[in] device = pointer to the device structure
+    //! \param[in] requestedSize = the requested transfer size in bytes. If non-zero this is the returned value. AKA an override to auto-detection
+    //! \param[in] fwdlSupport = pointer to a supported download modes structure with valid info for the device
+    //! \param[in] microcodelength = the total length of the microcode to be downloaded in bytes
+    //! \return the calculated transfer size in bytes. 0 is returned if it is not possible to meet device and OS
+    //! requirements for the update.
+    M_PARAM_RO(1)
+    M_PARAM_RO(3)
+    OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode_V2(const tDevice* M_NONNULL device,
+                                                       uint32_t                 requestedSize,
+                                                       const ptrFwdlSupportedModes M_NONNULL fwdlSupport,
+                                                       uint32_t                 microcodelength);
+
     //! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
     //! firmware download segment size that should work best with the given input values on this specific device.
     //! \param[in] device = tDevice used for the segment size query
     //! \param[in] requestedSize = requested transfer size in 512B blocks. If non-zero, this value is returned
     //! as-is (i.e., an override of auto-detection). If 0, the size is auto-selected from the supported modes.
-    //! \param[in] fwdlSupport = supported DL modes structure with valid info for the device
+    //! \param[in] fwdlSupport = version 2 supported DL modes structure with valid info for the device
     //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements.
+    //! \deprecated Legacy ABI: \a fwdlSupport is passed by value and the parameter is frozen at the
+    //! version 2 layout so already-compiled callers keep a compatible argument size. Use
+    //! get_fwdl_segment_size_for_microcode_V2() with byte-valued sizes instead.
+    M_DEPRECATED_REASON("Legacy ABI: fwdlSupport is passed by value in the frozen version 2 layout, and "
+                        "512B block units are legacy; use get_fwdl_segment_size_for_microcode_V2() with byte sizes instead.")
     M_PARAM_RO(1)
     OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size(const tDevice* M_NONNULL device,
                                                           uint16_t                 requestedSize,
                                                           supportedDLModes         fwdlSupport);
+
+    //! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
+    //! firmware download segment size that should work best with the given input values on this specific device.
+    //! \details Pointer-based replacement for get_fwdl_segment_size(). The supported modes are passed
+    //! by pointer, so the current \a fwdlSupportedModes layout and the frozen version 1 and 2
+    //! layouts are all accepted based on their \a size and \a version fields (the parameter is
+    //! declared as a \a ptrFwdlSupportedModes pointer; \a size is the primary layout discriminator,
+    //! with \a version as a secondary check since version numbers overlap between the current
+    //! layout and the frozen legacy version 1). The \c _V2 suffix marks the second generation of
+    //! this function (pointer-based, any supported layout) - it is not a supported-modes
+    //! structure version.
+    //! \param[in] device = tDevice used for the segment size query
+    //! \param[in] requestedSize = requested transfer size in 512B blocks. If non-zero, this value is returned
+    //! as-is (i.e., an override of auto-detection). If 0, the size is auto-selected from the supported modes.
+    //! \param[in] fwdlSupport = pointer to a supported DL modes structure with valid info for the device
+    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements.
+    //! \deprecated The 512B block-unit size is a legacy convention from the pre-byte layouts. Use
+    //! get_fwdl_segment_size_for_microcode_V2() with byte-valued sizes instead.
+    M_DEPRECATED_REASON("512B block units are legacy; use get_fwdl_segment_size_for_microcode_V2() with byte-sized "
+                        "segments instead.")
+    M_PARAM_RO(1)
+    M_PARAM_RO(3)
+    OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size_V2(const tDevice* M_NONNULL device,
+                                                            uint16_t                 requestedSize,
+                                                            const ptrFwdlSupportedModes M_NONNULL fwdlSupport);
 #if defined(__cplusplus)
 }
 #endif

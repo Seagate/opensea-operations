@@ -340,15 +340,20 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
         {
             // V4 precedence: segmentSizeBytes is authoritative when set; otherwise fall back to the legacy
             // segmentSize field (512B blocks), since callers that predate the byte-valued field (e.g. command
-            // line segment size overrides) set it directly. Both 0 = auto-select. The legacy field is kept as
-            // the 512B-block floor: the download math below still operates on it.
+            // line segment size overrides) set it directly. Both 0 = auto-select. The byte-valued field is kept
+            // byte-accurate; the legacy field is only a compatibility mirror.
             const uint32_t effectiveBytes = (options->segmentSizeBytes != 0)
                                                ? options->segmentSizeBytes
                                                : (C_CAST(uint32_t, options->segmentSize)
                                                   * C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE));
             options->segmentSizeBytes = effectiveBytes;
-            options->segmentSize      = M_STATIC_CAST(
-                uint16_t, M_Min(C_CAST(uint32_t, effectiveBytes / LEGACY_DRIVE_SEC_SIZE), UINT32_C(0xFFFF)));
+            // mirror the legacy field only when exactly representable in 512B blocks - floor-clamping
+            // would silently turn out-of-range overrides into a different (or auto) selection
+            options->segmentSize = (effectiveBytes % C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE) == 0 &&
+                                    effectiveBytes <= UINT32_C(0xFFFF) * C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE))
+                                      ? M_STATIC_CAST(
+                                            uint16_t, effectiveBytes / C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE))
+                                      : UINT16_C(0);
         }
         if (options->version < FIRMWARE_UPDATE_DATA_VERSION_V3)
         {
@@ -385,11 +390,11 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             }
         }
 
-        bool             automaticModeDetection = false;
-        supportedDLModes fwdlSupport;
-        M_INITIALIZE_STRUCTURE(&fwdlSupport, sizeof(supportedDLModes));
-        fwdlSupport.version = SUPPORTED_FWDL_MODES_VERSION;
-        fwdlSupport.size    = sizeof(supportedDLModes);
+        bool               automaticModeDetection = false;
+        fwdlSupportedModes fwdlSupport;
+        M_INITIALIZE_STRUCTURE(&fwdlSupport, sizeof(fwdlSupportedModes));
+        fwdlSupport.version = FWDL_MODES_SUPPORTED_VERSION;
+        fwdlSupport.size    = sizeof(fwdlSupportedModes);
         get_Supported_FWDL_Modes(device, &fwdlSupport);
 
         if (options->dlMode == FWDL_UPDATE_MODE_AUTOMATIC)
@@ -544,18 +549,27 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 break;
             }
 
-            options->segmentSize = M_STATIC_CAST(
-                uint16_t,
-                get_fwdl_segment_size_for_microcode(
-                    device, M_STATIC_CAST(uint32_t, options->segmentSize) * LEGACY_DRIVE_SEC_SIZE,
-                    fwdlSupport, options->firmwareMemoryLength) / LEGACY_DRIVE_SEC_SIZE);
+            // the transfer size stays in bytes end to end. The legacy field is a 16-bit 512B-block
+            // value (512B-32MB range), so round-tripping the byte value through it would truncate
+            // valid byte-valued overrides (e.g. 256) or floor anything above 32MB
+            const uint32_t segBytes = get_fwdl_segment_size_for_microcode_V2(
+                device,
+                fwdl_opts_is_V4(options) ? options->segmentSizeBytes
+                                         : M_STATIC_CAST(uint32_t, options->segmentSize) * LEGACY_DRIVE_SEC_SIZE,
+                &fwdlSupport, options->firmwareMemoryLength);
             if (fwdl_opts_is_V4(options))
             {
-                // the byte-valued field mirrors the actual segment size used (0 = nothing was selected)
-                options->segmentSizeBytes = M_STATIC_CAST(uint32_t, options->segmentSize) * LEGACY_DRIVE_SEC_SIZE;
+                // the byte-valued field reports the actual transfer size used (0 = nothing was selected)
+                options->segmentSizeBytes = segBytes;
             }
+            // legacy mirror only when exactly representable as 512B blocks
+            options->segmentSize =
+                (segBytes % C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE) == 0 &&
+                 segBytes <= UINT32_C(0xFFFF) * C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE))
+                    ? M_STATIC_CAST(uint16_t, segBytes / C_CAST(uint32_t, LEGACY_DRIVE_SEC_SIZE))
+                    : UINT16_C(0);
 
-            if (options->segmentSize == 0)
+            if (segBytes == 0)
             {
                 // no size met both the device and OS requirements on this hardware, so do not
                 // attempt the download at all. The caller can suggest a user override of the
@@ -564,7 +578,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 return ret;
             }
 
-            downloadSize      = options->segmentSize * LEGACY_DRIVE_SEC_SIZE;
+            downloadSize      = segBytes;
             downloadBlocks    = options->firmwareMemoryLength / downloadSize;
             downloadRemainder = options->firmwareMemoryLength % downloadSize;
 
@@ -861,12 +875,12 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
 //! \details This internal copy exists only so the size and version of a caller-supplied
 //! structure can be validated on any CPU. Fields added in later versions are marked with
 //! \since tags on the copies for those versions.
-//! \note Do not use directly. The current public structure (V3) is defined in
-//! firmware_download.h.
+//! \note Do not use directly. The current public structure (\a fwdlSupportedModes) is
+//! defined in firmware_download.h.
 typedef struct s_supportedDLModesV1
 {
-    size_t   size; //!< set to sizeof(supportedDLModes)
-    uint32_t version; //!< set to SUPPORTED_FWDL_MODES_VERSION
+    size_t   size; //!< set to sizeof(s_supportedDLModesV1)
+    uint32_t version; //!< set to SUPPORTED_FWDL_MODES_VERSION_V1
     bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports updating
                                      //!< firmware. Only likely false on really old SCSI or
                                      //!< ATA drives.
@@ -928,227 +942,153 @@ typedef struct s_supportedDLModesV1
 
 #define SUPPORTED_FWDL_MODES_VERSION_V2 2
 
-//! \brief Structure representing the supported download modes by a device, as of version 2.
-//! \details This internal copy exists only so the size and version of a caller-supplied
-//! structure can be validated on any CPU. Same field layout as V1.
-//! \since V2 The \a recommendedDownloadMode field changed from the legacy eDownloadMode
-//!            enum to eFirmwareUpdateMode (same values; no translation required).
-//! \note Do not use directly. The current public structure (V3) is defined in
-//! firmware_download.h.
-typedef struct s_supportedDLModesV2
-{
-    size_t   size; //!< set to sizeof(supportedDLModes)
-    uint32_t version; //!< set to SUPPORTED_FWDL_MODES_VERSION
-    bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports updating
-                                     //!< firmware. Only likely false on really old SCSI or
-                                     //!< ATA drives.
-    bool fullBuffer; //!< The full image download in a single command is supported. Equivalent
-                     //!< to FWDL_UPDATE_MODE_FULL.
-    bool segmented; //!< The segmented image download is supported. Equivalent to
-                    //!< FWDL_UPDATE_MODE_SEGMENTED.
-    bool deferred; //!< Deferred download mode and the activate command is supported.
-                   //!< Equivalent to FWDL_UPDATE_MODE_DEFERRED and
-                   //!< FWDL_UPDATE_MODE_ACTIVATE.
-    bool deferredSelectActivation; //!< SAS Only! Deferred activation mode is supported where
-                                   //!< activation events are configurable. (SPC mode Dh).
-    bool seagateDeferredPowerCycleActivate; //!< Seagate-specific deferred power cycle
-                                             //!< activation support. This is for pre-ACS-3
-                                             //!< devices with certain firmwares that supported
-                                             //!< FWDL_UPDATE_MODE_SEGMENTED as a deferred
-                                             //!< download where the only activation event is
-                                             //!< a power cycle.
-    bool firmwareDownloadDMACommandSupported; //!< The firmware download DMA command is
-                                               //!< supported. Applicable to ATA only.
-    bool scsiInfoPossiblyIncomplete; //!< The SCSI information may be incomplete. This may
-                                     //!< happen on older SCSI/SAS devices where it is not
-                                     //!< possible to confirm the supported download modes
-                                     //!< through standardized means.
-    bool deferredPowerCycleActivationSupported; //!< Deferred power cycle activation is
-                                                 //!< supported. SATA will always set this to
-                                                 //!< true.
-    bool deferredHardResetActivationSupported; //!< Deferred hard reset activation is supported.
-                                                //!< SAS only.
-    bool deferredVendorSpecificActivationSupported; //!< Deferred vendor-specific activation
-                                                     //!< is supported. SAS only.
-    uint32_t minSegmentSize; //!< \deprecated Use minSegmentSizeBytes instead. Minimum segment
-                             //!< size in 512B blocks. May not be accurate for SAS - the SCSI
-                             //!< paths historically stored raw byte values here. 0 means there
-                             //!< is no minimum.
-    uint32_t maxSegmentSize; //!< \deprecated Use maxSegmentSizeBytes instead. Maximum segment
-                             //!< size in 512B blocks. May not be accurate for SAS - the SCSI
-                             //!< paths historically stored raw byte values here. All F's means
-                             //!< there is no maximum.
-    uint16_t recommendedSegmentSize; //!< Recommended segment size in 512B blocks (ATA/NVMe
-                                     //!< only).
-    uint8_t driveOffsetBoundary; //!< Drive offset boundary. This is 2^<value>.
-    uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. This is the
-                                         //!< bytes value from the power-of-2 calculation in
-                                         //!< the comment above.
-    eFirmwareUpdateMode recommendedDownloadMode; //!< The recommended firmware update mode for
-                                                  //!< this device and the OS currently in use.
-                                                  //!< \since V2 (V1 used eDownloadMode)
-    SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles
-                                             //!< the activation of new microcode on FULL and
-                                             //!< Segmented modes.
-    eMLU multipleLogicalUnitsAffected; //!< Only set for multi-lun devices (SAS). NVMe also
-                                       //!< sets this since firmware updates affect all
-                                       //!< namespaces on the controller.
-    firmwareSlotInfo firmwareSlotInfo; //!< NVMe firmware slot info. May be unused on SAS/SATA
-                                       //!< or populate only a couple fields since these
-                                       //!< interfaces do not support multiple firmware slots.
-} supportedDLModesV2, *ptrSupportedDLModesV2;
+// The version 2 layout itself now lives in firmware_download.h as supportedDLModes, where it
+// is frozen for the legacy by-value segment size selectors. Version 1 and 2 must remain
+// byte-identical in memory (only their version stamp and the mode enum type name differ), so
+// every layout-size check uses one of the two mirrors and this pins them together.
+M_STATIC_ASSERT(sizeof(supportedDLModesV1) == sizeof(supportedDLModes),
+               s_supportedDLModesV1_and_supportedDLModes_must_remain_the_same_size);
 
-#define SUPPORTED_FWDL_MODES_VERSION_V3 3
+// There is intentionally no internal mirror of the removed branch-only version 3 layout:
+// it was superseded by the current \a fwdlSupportedModes layout in firmware_download.h
+// before being released, so no deployed structure can carry it and no code path must
+// recognize it beyond the current/frozen layouts handled below.
 
-//! \brief Structure representing the supported download modes by a device, as of version 3
-//! (current).
-//! \details This internal copy exists only so the size of a caller-supplied structure can be
-//! validated on any CPU. It must mirror the public supportedDLModes in firmware_download.h
-//! field for field. Do not change one without the other.
-//! \since V3 Added \a writeBuffer16Supported and the byte-valued segment limit/transfer size
-//!            fields. The block-unit fields above remain for backwards compatibility only.
-//! \note Do not use directly. Use the public supportedDLModes from firmware_download.h.
-typedef struct s_supportedDLModesV3
-{
-    size_t   size; //!< set to sizeof(supportedDLModes)
-    uint32_t version; //!< set to SUPPORTED_FWDL_MODES_VERSION
-    bool downloadMicrocodeSupported; //!< Set to true to indicate this device supports updating
-                                     //!< firmware. Only likely false on really old SCSI or
-                                     //!< ATA drives.
-    bool fullBuffer; //!< The full image download in a single command is supported. Equivalent
-                     //!< to FWDL_UPDATE_MODE_FULL.
-    bool segmented; //!< The segmented image download is supported. Equivalent to
-                    //!< FWDL_UPDATE_MODE_SEGMENTED.
-    bool deferred; //!< Deferred download mode and the activate command is supported.
-                   //!< Equivalent to FWDL_UPDATE_MODE_DEFERRED and
-                   //!< FWDL_UPDATE_MODE_ACTIVATE.
-    bool deferredSelectActivation; //!< SAS Only! Deferred activation mode is supported where
-                                   //!< activation events are configurable. (SPC mode Dh).
-    bool seagateDeferredPowerCycleActivate; //!< Seagate-specific deferred power cycle
-                                             //!< activation support. This is for pre-ACS-3
-                                             //!< devices with certain firmwares that supported
-                                             //!< FWDL_UPDATE_MODE_SEGMENTED as a deferred
-                                             //!< download where the only activation event is
-                                             //!< a power cycle.
-    bool firmwareDownloadDMACommandSupported; //!< The firmware download DMA command is
-                                               //!< supported. Applicable to ATA only.
-    bool scsiInfoPossiblyIncomplete; //!< The SCSI information may be incomplete. This may
-                                     //!< happen on older SCSI/SAS devices where it is not
-                                     //!< possible to confirm the supported download modes
-                                     //!< through standardized means.
-    bool deferredPowerCycleActivationSupported; //!< Deferred power cycle activation is
-                                                 //!< supported. SATA will always set this to
-                                                 //!< true.
-    bool deferredHardResetActivationSupported; //!< Deferred hard reset activation is supported.
-                                                //!< SAS only.
-    bool deferredVendorSpecificActivationSupported; //!< Deferred vendor-specific activation
-                                                     //!< is supported. SAS only.
-    // The block-unit fields below are obsolete for V3+ consumers: they are populated for
-    // backwards compatibility only, and their documented unit (512B blocks) was only ever
-    // correct for ATA and NVMe.
-    uint32_t minSegmentSize; //!< \deprecated Use minSegmentSizeBytes instead. 512B blocks.
-                             //!< May not be accurate for SAS. 0 = no minimum.
-    uint32_t maxSegmentSize; //!< \deprecated Use maxSegmentSizeBytes instead. 512B blocks.
-                             //!< Raw byte values for SCSI. All F's = no maximum.
-    uint16_t recommendedSegmentSize; //!< \deprecated Use recommendedTransferSizeBytes
-                                     //!< instead. Recommended segment size in 512B blocks.
-    uint8_t driveOffsetBoundary; //!< Drive offset boundary. This is 2^<value>.
-    uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. This is the
-                                         //!< bytes value from the power-of-2 calculation in
-                                         //!< the comment above.
-    eFirmwareUpdateMode recommendedDownloadMode; //!< The recommended firmware update mode for
-                                                  //!< this device and the OS currently in use.
-                                                  //!< \since V2 (V1 used eDownloadMode)
-    SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles
-                                             //!< the activation of new microcode on FULL and
-                                             //!< Segmented modes.
-    eMLU multipleLogicalUnitsAffected; //!< Only set for multi-lun devices (SAS). NVMe also
-                                        //!< sets this since firmware updates affect all
-                                        //!< namespaces on the controller.
-    firmwareSlotInfo firmwareSlotInfo; //!< NVMe firmware slot info. May be unused on SAS/SATA
-                                        //!< or populate only a couple fields since these
-                                        //!< interfaces do not support multiple firmware slots.
-    bool writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command
-                                 //!< (64-bit offsets) is supported for firmware updates. This
-                                 //!< allows for much larger firmware images than the
-                                 //!< 10-byte version of the command. \since V3
-    // V3: byte-valued limits, authoritative for V3 and later. The legacy fields above vary
-    // in unit by protocol (blocks for ATA/NVMe, raw bytes historically stored by the SCSI
-    // paths), so the byte values below are the only reliable cross-protocol values.
-    uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum. \since V3
-    uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum.
-                                  //!< \since V3
-    uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not
-                                            //!< determinable. \since V3
-} supportedDLModesV3, *ptrSupportedDLModesV3;
+// Translation helpers between the frozen legacy layouts and the current fwdlSupportedModes
+// layout. The legacy by-value selectors, the legacy in-place fills, and older callers all go
+// through these, so the rest of this file only ever touches the current layout.
 
-// V3/V4 write-safety predicates: older-version callers may pass a struct that is smaller than the
-// current one, and discovery fills these structures in place, so any field added in a newer version
-// must only be written when the caller's struct is at least as big as the version that introduced it.
-static M_INLINE bool fwdl_modes_is_V3(const supportedDLModes* M_NONNULL modes)
+// The legacy block-unit limit fields are 512B blocks for ATA/NVMe, but the SCSI discovery paths
+// historically stored raw byte values in the same fields, so the drive type selects the
+// conversion. 0xFFFF is the ATA "not reported" sentinel and maps to the byte sentinels.
+static uint32_t fwdl_Legacy_Limit_To_Bytes(uint32_t legacyValue, bool isMax, bool isBlocks)
 {
-    return modes->size >= sizeof(supportedDLModesV3);
+    if (legacyValue == 0xFFFF)
+    {
+        return isMax ? UINT32_MAX : UINT32_C(0);
+    }
+    if (!isBlocks)
+    {
+        return legacyValue; // SCSI paths stored raw bytes
+    }
+    if (legacyValue == UINT32_MAX) // "no maximum" sentinel, not block data
+    {
+        return UINT32_MAX;
+    }
+    return legacyValue * UINT32_C(512);
 }
 
-typedef enum
+//! \brief Converts a frozen version 1 or 2 structure (identical in-memory layouts, differing
+//! only in the mode enum type name whose values are cross-compatible) to the current layout.
+//! \details The new capability bools have no legacy source: the temporary-download flags are
+//! conservatively false, activateDeferred is true by the historical "if deferred is supported
+//! so is activate" assumption, and writeBuffer16Supported is false (no data in those layouts).
+static bool fwdl_Import_To_Current(const tDevice* M_NONNULL         device,
+                                    ptrFwdlSupportedModes M_NONNULL out,
+                                    const void* M_NONNULL         legacy,
+                                    size_t                      legacySize)
 {
-    FWDL_LEGACY_SEGMENT_UNITS_BLOCKS = 0, // legacy field holds 512B blocks (ATA, NVMe)
-    FWDL_LEGACY_SEGMENT_UNITS_BYTES  = 1  // legacy field holds raw bytes (SCSI discovery legacy behavior)
-} eFwdlLegacySegmentUnits;
+    const supportedDLModes* legacyModes = C_CAST(const supportedDLModes*, legacy);
+    // V1 and V2 are the same layout (see the _Static_assert at their definitions), so a
+    // single size comparison covers both
+    if (legacySize != sizeof(supportedDLModesV1) ||
+        legacyModes->version < SUPPORTED_FWDL_MODES_VERSION_V1 ||
+        legacyModes->version > SUPPORTED_FWDL_MODES_VERSION_V2)
+    {
+        return false;
+    }
+    M_INITIALIZE_STRUCTURE(out, sizeof(*out));
+    out->version = FWDL_MODES_SUPPORTED_VERSION;
+    out->size    = sizeof(fwdlSupportedModes);
+    out->downloadMicrocodeSupported          = legacyModes->downloadMicrocodeSupported;
+    out->fullBuffer                          = legacyModes->fullBuffer;
+    out->temporaryFullBuffer                 = false;
+    out->segmented                           = legacyModes->segmented;
+    out->temporarySegmented                  = false;
+    out->deferred                            = legacyModes->deferred;
+    out->deferredSelectActivation            = legacyModes->deferredSelectActivation;
+    out->activateDeferred                    = true;
+    out->seagateDeferredPowerCycleActivate   = legacyModes->seagateDeferredPowerCycleActivate;
+    out->firmwareDownloadDMACommandSupported = legacyModes->firmwareDownloadDMACommandSupported;
+    out->scsiInfoPossiblyIncomplete          = legacyModes->scsiInfoPossiblyIncomplete;
+    out->deferredPowerCycleActivationSupported     = legacyModes->deferredPowerCycleActivationSupported;
+    out->deferredHardResetActivationSupported      = legacyModes->deferredHardResetActivationSupported;
+    out->deferredVendorSpecificActivationSupported = legacyModes->deferredVendorSpecificActivationSupported;
+    out->writeBuffer16Supported                  = false;
 
-/*
-	Keeps the block-unit legacy fields and the V3 byte-valued fields consistent: the legacy values are
-	written exactly as they were always written (quirks included - SCSI paths store raw byte values in a
-	field documented as \"512B blocks\"), while the V3 byte fields are the authoritative cross-protocol
-	values with consistent sentinels (0 = no/unknown minimum, UINT32_MAX = no maximum).
-*/
-static void fwdl_Set_Segment_Size_Limit(ptrSupportedDLModes M_NONNULL supportedModes,
-                                        eFwdlLegacySegmentUnits legacyUnits,
-                                        bool                    isMax,
-                                        uint32_t                legacyValue)
+    const bool legacyValueIsBlocks = get_Device_DriveType(device) != SCSI_DRIVE;
+    out->minSegmentSizeBytes          =
+        fwdl_Legacy_Limit_To_Bytes(legacyModes->minSegmentSize, false, legacyValueIsBlocks);
+    out->maxSegmentSizeBytes          =
+        fwdl_Legacy_Limit_To_Bytes(legacyModes->maxSegmentSize, true, legacyValueIsBlocks);
+    out->recommendedTransferSizeBytes = legacyModes->recommendedSegmentSize == UINT16_MAX
+                                            ? UINT32_C(0) // "not determinable"
+                                            : fwdl_Legacy_Limit_To_Bytes(
+                                                  C_CAST(uint32_t, legacyModes->recommendedSegmentSize),
+                                                  false, legacyValueIsBlocks);
+    if (legacyModes->driveOffsetBoundaryInBytes > 0)
+    {
+        out->driveOffsetBoundaryInBytes = legacyModes->driveOffsetBoundaryInBytes;
+    }
+    else if (legacyModes->driveOffsetBoundary > 0 && legacyModes->driveOffsetBoundary < 32)
+    {
+        out->driveOffsetBoundaryInBytes = UINT32_C(1) << legacyModes->driveOffsetBoundary;
+    }
+    out->recommendedDownloadMode      = C_CAST(eFirmwareUpdateMode, legacyModes->recommendedDownloadMode);
+    out->codeActivation               = legacyModes->codeActivation;
+    out->multipleLogicalUnitsAffected = legacyModes->multipleLogicalUnitsAffected;
+    out->firmwareSlotInfo             = legacyModes->firmwareSlotInfo;
+    return true;
+}
+
+//! \brief Converts the current layout back to the frozen version 2 layout (identical to
+//! version 1 in memory). Byte limits convert back to the documented 512B block units where
+//! representable; the new capability bools have no legacy destination and are dropped.
+static void fwdl_Export_To_Legacy_V2(const ptrFwdlSupportedModes M_NONNULL in,
+                                     uint32_t                    legacyVersion,
+                                     supportedDLModes* M_NONNULL out)
 {
-    if (isMax)
+    M_INITIALIZE_STRUCTURE(out, sizeof(*out));
+    out->size    = sizeof(supportedDLModes);
+    out->version = legacyVersion;
+    out->downloadMicrocodeSupported          = in->downloadMicrocodeSupported;
+    out->fullBuffer                          = in->fullBuffer;
+    out->segmented                           = in->segmented;
+    out->deferred                            = in->deferred;
+    out->deferredSelectActivation            = in->deferredSelectActivation;
+    out->seagateDeferredPowerCycleActivate   = in->seagateDeferredPowerCycleActivate;
+    out->firmwareDownloadDMACommandSupported = in->firmwareDownloadDMACommandSupported;
+    out->scsiInfoPossiblyIncomplete          = in->scsiInfoPossiblyIncomplete;
+    out->deferredPowerCycleActivationSupported     = in->deferredPowerCycleActivationSupported;
+    out->deferredHardResetActivationSupported      = in->deferredHardResetActivationSupported;
+    out->deferredVendorSpecificActivationSupported = in->deferredVendorSpecificActivationSupported;
+    // UINT32_MAX stays as the "no maximum" sentinel; anything smaller floors to its block count
+    out->minSegmentSize         = in->minSegmentSizeBytes == UINT32_MAX
+                                      ? UINT32_MAX
+                                      : in->minSegmentSizeBytes / UINT32_C(512);
+    out->maxSegmentSize         = in->maxSegmentSizeBytes == UINT32_MAX
+                                      ? UINT32_MAX
+                                      : in->maxSegmentSizeBytes / UINT32_C(512);
+    out->recommendedSegmentSize =
+        in->recommendedTransferSizeBytes == 0 || in->recommendedTransferSizeBytes >= 0xFFFE0000
+            ? UINT16_MAX
+            : C_CAST(uint16_t, in->recommendedTransferSizeBytes / UINT32_C(512));
+    out->driveOffsetBoundaryInBytes = in->driveOffsetBoundaryInBytes;
+    if (in->driveOffsetBoundaryInBytes > 1 &&
+        (in->driveOffsetBoundaryInBytes & (in->driveOffsetBoundaryInBytes - 1)) == 0)
     {
-        supportedModes->maxSegmentSize = legacyValue;
+        out->driveOffsetBoundary = C_CAST(uint8_t, log2_power2(in->driveOffsetBoundaryInBytes));
     }
-    else
-    {
-        supportedModes->minSegmentSize = legacyValue;
-    }
-    if (!fwdl_modes_is_V3(supportedModes))
-    {
-        return;
-    }
-    uint32_t bytes;
-    if (legacyUnits == FWDL_LEGACY_SEGMENT_UNITS_BLOCKS)
-    {
-        // 512B block value; the sentinel values are not block data, so they map straight through
-        bytes = (legacyValue == UINT32_MAX) ? UINT32_MAX : legacyValue * UINT32_C(512);
-    }
-    else
-    {
-        bytes = legacyValue;
-        // the report-all-ops path has historically stored 0xFFFF for \"size not reported\", which means
-        // \"no maximum\" the same way UINT32_MAX does everywhere else
-        if (isMax && legacyValue == UINT32_C(0xFFFF))
-        {
-            bytes = UINT32_MAX;
-        }
-    }
-    if (isMax)
-    {
-        supportedModes->maxSegmentSizeBytes = bytes;
-    }
-    else
-    {
-        supportedModes->minSegmentSizeBytes = bytes;
-    }
+    out->recommendedDownloadMode      = C_CAST(eFirmwareUpdateMode, in->recommendedDownloadMode);
+    out->codeActivation               = in->codeActivation;
+    out->multipleLogicalUnitsAffected = in->multipleLogicalUnitsAffected;
+    out->firmwareSlotInfo             = in->firmwareSlotInfo;
 }
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static void get_ATA_Identify_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                  ptrSupportedDLModes M_NONNULL supportedModes)
+static void get_ATA_Identify_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                  ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     // first check the bits in the identify data
     if ((is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word053)) &&
@@ -1160,7 +1100,6 @@ static void get_ATA_Identify_Supported_FWDL_Modes(const tDevice* M_NONNULL      
         supportedModes->firmwareDownloadDMACommandSupported = true;
         supportedModes->fullBuffer                          = true;
         supportedModes->driveOffsetBoundaryInBytes          = LEGACY_DRIVE_SEC_SIZE;
-        supportedModes->driveOffsetBoundary                 = 9;
     }
     if ((is_ATA_Identify_Word_Valid_With_Bits_14_And_15(le16_to_host(device->drive_info.IdentifyData.ata.Word083)) &&
          le16_to_host(device->drive_info.IdentifyData.ata.Word083) & BIT0) ||
@@ -1183,23 +1122,25 @@ static void get_ATA_Identify_Supported_FWDL_Modes(const tDevice* M_NONNULL      
     }
     if (is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word234)))
     {
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false,
-                                    M_BytesTo2ByteValue(M_Byte1(device->drive_info.IdentifyData.ata.Word234),
-                                                        M_Byte0(device->drive_info.IdentifyData.ata.Word234)));
+        supportedModes->minSegmentSizeBytes =
+            M_BytesTo2ByteValue(M_Byte1(device->drive_info.IdentifyData.ata.Word234),
+                                M_Byte0(device->drive_info.IdentifyData.ata.Word234)) *
+            UINT32_C(512);
     }
     else
     {
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false, UINT32_C(0));
+        supportedModes->minSegmentSizeBytes = UINT32_C(0);
     }
     if (is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word235)))
     {
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true,
-                                    M_BytesTo2ByteValue(M_Byte1(device->drive_info.IdentifyData.ata.Word235),
-                                                        M_Byte0(device->drive_info.IdentifyData.ata.Word235)));
+        supportedModes->maxSegmentSizeBytes =
+            M_BytesTo2ByteValue(M_Byte1(device->drive_info.IdentifyData.ata.Word235),
+                                M_Byte0(device->drive_info.IdentifyData.ata.Word235)) *
+            UINT32_C(512);
     }
     else
     {
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true, UINT32_MAX);
+        supportedModes->maxSegmentSizeBytes = UINT32_MAX;
     }
     if (is_Seagate_Family(device) == SEAGATE &&
         is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word243)) &&
@@ -1212,12 +1153,12 @@ static void get_ATA_Identify_Supported_FWDL_Modes(const tDevice* M_NONNULL      
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static void get_ATA_ID_Data_Log_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                     ptrSupportedDLModes M_NONNULL supportedModes)
+static void get_ATA_ID_Data_Log_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                     ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     // now try reading the supportd capabilities page of the identify device data log for the remaining info
     // (deferred download)
-    DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, LEGACY_DRIVE_SEC_SIZE);
+    DECLARE_ZERO_INIT_ARRAY(uint8_t, supportedCapabilities, ATA_LOG_PAGE_LEN_BYTES);
     if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
                                              ATA_ID_DATA_LOG_SUPPORTED_CAPABILITIES, supportedCapabilities,
                                              ATA_LOG_PAGE_LEN_BYTES, 0))
@@ -1253,6 +1194,7 @@ static void get_ATA_ID_Data_Log_Supported_FWDL_Modes(const tDevice* M_NONNULL   
             {
                 supportedModes->deferred                              = true;
                 supportedModes->deferredPowerCycleActivationSupported = true;
+                supportedModes->activateDeferred = true;
             }
             if (dlMicrocodeBits & BIT33)
             {
@@ -1262,45 +1204,86 @@ static void get_ATA_ID_Data_Log_Supported_FWDL_Modes(const tDevice* M_NONNULL   
             {
                 supportedModes->segmented = true;
             }
-            fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true,
-                                        M_BytesTo2ByteValue(M_Byte3(dlMicrocodeBits), M_Byte2(dlMicrocodeBits)));
-            if (supportedModes->downloadMicrocodeSupported &&
-                !(supportedModes->maxSegmentSize > 0 && supportedModes->maxSegmentSize < 0xFFFF))
-            {
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true, UINT32_MAX);
-            }
-            fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false,
-                                        M_BytesTo2ByteValue(M_Byte1(dlMicrocodeBits), M_Byte0(dlMicrocodeBits)));
-            if (supportedModes->downloadMicrocodeSupported &&
-                !(supportedModes->minSegmentSize > 0 && supportedModes->minSegmentSize < 0xFFFF))
-            {
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false, UINT32_C(0));
-            }
+            const uint32_t maxBlocks = M_BytesTo2ByteValue(M_Byte3(dlMicrocodeBits), M_Byte2(dlMicrocodeBits));
+            supportedModes->maxSegmentSizeBytes =
+                (supportedModes->downloadMicrocodeSupported && !(maxBlocks > 0 && maxBlocks < 0xFFFF))
+                    ? UINT32_MAX
+                    : maxBlocks * UINT32_C(512);
+            const uint32_t minBlocks = M_BytesTo2ByteValue(M_Byte1(dlMicrocodeBits), M_Byte0(dlMicrocodeBits));
+            supportedModes->minSegmentSizeBytes =
+                (supportedModes->downloadMicrocodeSupported && !(minBlocks > 0 && minBlocks < 0xFFFF))
+                    ? UINT32_C(0)
+                    : minBlocks * UINT32_C(512);
         }
     }
 }
 
 M_PARAM_RO(1)
+static bool ata_microcode_pending_activation(const tDevice* M_NONNULL       device)
+{
+    bool pendingActivation = false;
+    DECLARE_ZERO_INIT_ARRAY(uint8_t, currentSettings, ATA_LOG_PAGE_LEN_BYTES);
+    if (SUCCESS == send_ATA_Read_Log_Ext_Cmd(device, ATA_LOG_IDENTIFY_DEVICE_DATA,
+                                             ATA_ID_DATA_LOG_CURRENT_SETTINGS, currentSettings,
+                                             ATA_LOG_PAGE_LEN_BYTES, 0))
+    {
+        uint64_t currentSettingsQword = M_BytesTo8ByteValue(
+            currentSettings[15], currentSettings[14], currentSettings[13], currentSettings[12],
+            currentSettings[11], currentSettings[10], currentSettings[9], currentSettings[8]);
+        // this bit should always be set to 1, but doesn't hurt to check
+        if (currentSettingsQword & ATA_ID_DATA_QWORD_VALID_BIT)
+        {
+            if (currentSettingsQword & BIT19)
+            {
+                pendingActivation = true;
+            }
+        }
+    }
+    return pendingActivation;
+}
+
+M_PARAM_RO(1)
 M_PARAM_WO(2)
-static eReturnValues get_ATA_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                  ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_ATA_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                  ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
     get_ATA_Identify_Supported_FWDL_Modes(device, supportedModes);
     get_ATA_ID_Data_Log_Supported_FWDL_Modes(device, supportedModes);
+    supportedModes->firmwareSlotInfo.firmwareSlotInfoValid = true;
+    supportedModes->firmwareSlotInfo.activeSlot            = 1;
+    supportedModes->firmwareSlotInfo.nextSlotToBeActivated = ata_microcode_pending_activation(device) == true ? 1 : 0;
+    supportedModes->firmwareSlotInfo.numberOfSlots = 1;
+    if (safe_strlen(return_Device_Child_Product_Revision(device)) > 0)
+    {
+        if (0 != safe_strcpy(supportedModes->firmwareSlotInfo.slotRevisionInfo[0].revision, 9,
+                                     return_Device_Child_Product_Revision(device)))
+        {
+            print_str("Error: failed to copy firmware slot revision during firmware download.\n");
+            return MEMORY_FAILURE;
+        }
+    }
+    else if (0 != safe_strcpy(supportedModes->firmwareSlotInfo.slotRevisionInfo[0].revision, 9,
+                                     return_Device_Product_Revision(device)))
+    {
+        print_str("Error: failed to copy firmware slot revision during firmware download.\n");
+        return MEMORY_FAILURE;
+    }
     return ret;
 }
 
 M_PARAM_RO(1)
 M_PARAM_RW(2)
-static eReturnValues get_NVMe_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                   ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_NVMe_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                   ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
     if (le16_to_host(device->drive_info.IdentifyData.nvme.ctrl.oacs) & BIT2)
     {
         supportedModes->downloadMicrocodeSupported = true;
         supportedModes->deferred                   = true;
+        // NVMe firmware images are activated with the commit action
+        supportedModes->activateDeferred = true;
         supportedModes->multipleLogicalUnitsAffected =
             MLU_AFFECTS_ALL_LU; // Firmware affects all namespaces attached to the controller
         // byte 260
@@ -1308,45 +1291,35 @@ static eReturnValues get_NVMe_Supported_FWDL_Modes(const tDevice* M_NONNULL     
         // BITS 3:1 = number of supported firmware slots
         // BIT4 = firmware activation without a reset
         // byte 319 - update granularity
-        uint32_t updateGranularity                 = device->drive_info.IdentifyData.nvme.ctrl.fwug;
-        supportedModes->driveOffsetBoundaryInBytes = updateGranularity * 4096;
+        uint32_t updateGranularity = device->drive_info.IdentifyData.nvme.ctrl.fwug;
         // NVMe reports transfer limits in bytes (via update granularity); no reported max
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false, UINT32_C(0));
-        fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true, UINT32_MAX);
+        supportedModes->driveOffsetBoundaryInBytes = updateGranularity * 4096;
+        supportedModes->minSegmentSizeBytes        = UINT32_C(0);
+        supportedModes->maxSegmentSizeBytes        = UINT32_MAX;
         if (updateGranularity == 0xFF)
         {
             // no granularity limits
-            // 2^2 = 4, which is a dword and smallest unit for the NVMe command
-            supportedModes->driveOffsetBoundary = 2;
-            // 4 because of DWords
+            // 4 because of DWords, the smallest unit for the NVMe command
             supportedModes->driveOffsetBoundaryInBytes = 4;
         }
         else if (updateGranularity > 0)
         {
-            supportedModes->driveOffsetBoundary =
-                C_CAST(uint8_t, log2_power2(supportedModes->driveOffsetBoundaryInBytes));
-            fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false,
-                                        C_CAST(uint32_t, supportedModes->driveOffsetBoundaryInBytes /
-                                                               LEGACY_DRIVE_SEC_SIZE));
-            fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, true, UINT32_MAX);
+            supportedModes->minSegmentSizeBytes = supportedModes->driveOffsetBoundaryInBytes;
+            supportedModes->maxSegmentSizeBytes = UINT32_MAX;
         }
         else
         {
             // granularity not provided
-            supportedModes->driveOffsetBoundary        = 2;
             supportedModes->driveOffsetBoundaryInBytes = 4;
             // 4096B assume this is the minimum
-            fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false, UINT32_C(8));
+            supportedModes->minSegmentSizeBytes = UINT32_C(4096);
 #if defined(_WIN32) && WINVER >= SEA_WIN32_WINNT_WIN10
             if (device->os_info.fwdlIOsupport.fwdlIOSupported)
             {
                 // If we got here in Windows, then we need to make sure we follow any default rules MS sets for
                 // using their API
                 supportedModes->driveOffsetBoundaryInBytes = device->os_info.fwdlIOsupport.payloadAlignment;
-                supportedModes->driveOffsetBoundary =
-                    C_CAST(uint8_t, log2_power2(supportedModes->driveOffsetBoundaryInBytes));
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BLOCKS, false,
-                                            supportedModes->driveOffsetBoundaryInBytes / LEGACY_DRIVE_SEC_SIZE);
+                supportedModes->minSegmentSizeBytes        = device->os_info.fwdlIOsupport.payloadAlignment;
             }
 #endif // defined(_WIN32) && WINVER >= SEA_WIN32_WINNT_WIN10
         }
@@ -1355,32 +1328,20 @@ static eReturnValues get_NVMe_Supported_FWDL_Modes(const tDevice* M_NONNULL     
                                           device->drive_info.IdentifyData.nvme.ctrl.vs[VS_OFF_3072 + 8]);
         if (id == 0xFE19)
         {
-            // maximum segment size reported in same format as granularity in VS byte 3082
-            supportedModes->maxSegmentSize =
-                (M_STATIC_CAST(uint32_t, device->drive_info.IdentifyData.nvme.ctrl.vs[VS_OFF_3072 + 10]) *
-                 UINT32_C(4096)) /
-                UINT32_C(512);
-            // note division by 512 to match current use of this structure member
-            if (fwdl_modes_is_V3(supportedModes))
-            {
-                supportedModes->maxSegmentSizeBytes = supportedModes->maxSegmentSize * UINT32_C(512);
-            }
+            // maximum transfer size reported in the same granularity format as FWUG in VS byte 3082
+            supportedModes->maxSegmentSizeBytes =
+                M_STATIC_CAST(uint32_t, device->drive_info.IdentifyData.nvme.ctrl.vs[VS_OFF_3072 + 10]) *
+                UINT32_C(4096);
         }
 #if defined(_WIN32) && WINVER >= SEA_WIN32_WINNT_WIN10
         if (device->os_info.fwdlIOsupport.fwdlIOSupported)
         {
             // If Windows, then we need to make sure we don't break their rules.-TJE
-            if ((supportedModes->maxSegmentSize / 512) > device->os_info.fwdlIOsupport.maxXferSize)
+            // clamp to the API max, preserving the UINT32_MAX "no maximum" sentinel
+            if (supportedModes->maxSegmentSizeBytes != UINT32_MAX &&
+                supportedModes->maxSegmentSizeBytes > device->os_info.fwdlIOsupport.maxXferSize)
             {
-                supportedModes->maxSegmentSize =
-                    device->os_info.fwdlIOsupport.maxXferSize / 512; // segments are in 512B blocks for
-            }
-            if (fwdl_modes_is_V3(supportedModes))
-            {
-                // preserve the UINT32_MAX "no maximum" sentinel instead of multiplying it
-                supportedModes->maxSegmentSizeBytes = supportedModes->maxSegmentSize == UINT32_MAX
-                                                         ? UINT32_MAX
-                                                         : supportedModes->maxSegmentSize * UINT32_C(512);
+                supportedModes->maxSegmentSizeBytes = device->os_info.fwdlIOsupport.maxXferSize;
             }
         }
 #endif // defined(_WIN32) && WINVER >= SEA_WIN32_WINNT_WIN10
@@ -1437,8 +1398,8 @@ static eReturnValues get_NVMe_Supported_FWDL_Modes(const tDevice* M_NONNULL     
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static eReturnValues get_SCSI_Ext_Inq_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                           ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_SCSI_Ext_Inq_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                           ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret    = SUCCESS;
     uint8_t* extendedInq = M_REINTERPRET_CAST(uint8_t*, safe_calloc_aligned(VPD_EXTENDED_INQUIRY_LEN, sizeof(uint8_t),
@@ -1464,18 +1425,20 @@ static eReturnValues get_SCSI_Ext_Inq_Supported_FWDL_Modes(const tDevice* M_NONN
             if (extendedInq[12] & BIT4) // dms valid
             {
                 supportedModes->downloadMicrocodeSupported = true;
-                // bit 7 = dm_md_4 - temporary...not saving at this time since it's rarely used.
+                // bit 7 = dm_md_4 - temporary full download
+                supportedModes->temporaryFullBuffer = M_ToBool(extendedInq[19] & BIT7);
                 // bit 6 = dm_md_5
-                supportedModes->fullBuffer = M_ToBool(extendedInq[19] & BIT6);
-                // bit 5 = dm_md_6 - segmented temporary...not saving at this time since it's rarely used
+                supportedModes->fullBuffer          = M_ToBool(extendedInq[19] & BIT6);
+                // bit 5 = dm_md_6 - segmented temporary download
+                supportedModes->temporarySegmented = M_ToBool(extendedInq[19] & BIT5);
                 // bit 4 = dm_md_7
-                supportedModes->segmented = M_ToBool(extendedInq[19] & BIT4);
+                supportedModes->segmented  = M_ToBool(extendedInq[19] & BIT4);
                 // bit 3 = dm_md_d - deferred, select activation
                 supportedModes->deferredSelectActivation = M_ToBool(extendedInq[19] & BIT3);
                 // bit 2 = dm_md_e - deferred
                 supportedModes->deferred = M_ToBool(extendedInq[19] & BIT2);
-                // bit 1 = dm_md_f - activate deferred code (part of mode e. If mode e is supported, so should f
-                // - TJE
+                // bit 1 = dm_md_f - activate deferred code; only meaningful when deferred
+                supportedModes->activateDeferred = M_ToBool(extendedInq[19] & BIT1);
             }
             else
             {
@@ -1495,8 +1458,8 @@ static eReturnValues get_SCSI_Ext_Inq_Supported_FWDL_Modes(const tDevice* M_NONN
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                                       ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                                       ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
     // else try requesting all supported OPs and parse that information??? It could be report all is
@@ -1548,21 +1511,30 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                             {
                                 switch (serviceAction)
                                 {
-                                    // case SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE:
+                                case SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE:
+                                    supportedModes->downloadMicrocodeSupported = true;
+                                    supportedModes->temporaryFullBuffer        = true;
+                                    // Temp microcode downloads do not save, so no segment size limits apply
+                                    supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                                    supportedModes->minSegmentSizeBytes = UINT32_C(0);
+                                    supportedModes->multipleLogicalUnitsAffected = mlu;
+                                    break;
                                 case SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE:
                                     supportedModes->downloadMicrocodeSupported   = true;
                                     supportedModes->fullBuffer                   = true;
                                     supportedModes->multipleLogicalUnitsAffected = mlu;
                                     break;
-                                    // case SCSI_WB_DL_MICROCODE_OFFSETS_ACTIVATE:
+                                case SCSI_WB_DL_MICROCODE_OFFSETS_ACTIVATE:
+                                    supportedModes->downloadMicrocodeSupported = true;
+                                    supportedModes->temporarySegmented = true;
+                                    supportedModes->multipleLogicalUnitsAffected = mlu;
+                                    break;
                                 case SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE:
                                     supportedModes->downloadMicrocodeSupported = true;
                                     supportedModes->segmented                  = true;
-                                    // In this format, we cannot determine minimum or maximum
-                                    // transfer sizes. so set to max. Legacy: stored 0xFFFF for "not reported"
-                                    // (a blocks-unit value), so both representations mean "no maximum".
-                                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_C(0xFFFF));
-                                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                                    // In this format there are no transfer size limits reported, so
+                                    supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                                    supportedModes->minSegmentSizeBytes = UINT32_C(0);
                                     supportedModes->multipleLogicalUnitsAffected = mlu;
                                     break;
                                 case SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER:
@@ -1575,12 +1547,10 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                                     supportedModes->deferred                     = true;
                                     supportedModes->multipleLogicalUnitsAffected = mlu;
                                     break;
-                                case SCSI_WB_ACTIVATE_DEFERRED_MICROCODE: // not currently
-                                                                          // handled since it is
-                                                                          // assumed that this
-                                                                          // will be present if
-                                                                          // the deferred modes
-                                                                          // are supported
+                                case SCSI_WB_ACTIVATE_DEFERRED_MICROCODE:
+                                    supportedModes->activateDeferred = true;
+                                    supportedModes->multipleLogicalUnitsAffected = mlu;
+                                    break;
                                 default:
                                     break;
                                 }
@@ -1601,9 +1571,8 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                             }
                             break;
                         // TODO(WB16): when the transport layer lands the new Write Buffer 16 command support,
-                        // add "case <opcode>:" here to set supportedModes->writeBuffer16Supported (guarded by
-                        // fwdl_modes_is_V3). Do not hardcode a raw opcode until it is defined next to
-                        // WRITE_BUFFER_CMD in the transport headers.
+                        // add "case <opcode>:" here to set supportedModes->writeBuffer16Supported. Do not hardcode a
+                        // raw opcode until it is defined next to WRITE_BUFFER_CMD in the transport headers.
                         default:
                             break;
                         }
@@ -1627,8 +1596,8 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                 supportedModes->scsiInfoPossiblyIncomplete =
                     false; // setting this since we know it's NVMe, so we're pretty sure that this is
                            // what we'll have from SCSI translation
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                supportedModes->minSegmentSizeBytes = UINT32_C(0);
                 supportedModes->multipleLogicalUnitsAffected = MLU_AFFECTS_ALL_LU;
             }
             else
@@ -1639,8 +1608,8 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                 // enough.
                 supportedModes->fullBuffer     = true;
                 supportedModes->segmented      = true;
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                supportedModes->minSegmentSizeBytes = UINT32_C(0);
             }
         }
         safe_free_aligned(&reportAllOPs);
@@ -1654,8 +1623,8 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                                   ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                                   ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues                ret = SUCCESS;
     scsiOperationCodeInfoRequest writeBufSupReq;
@@ -1685,24 +1654,24 @@ static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice
                 supportedModes->fullBuffer                 = true;
             }
             // WRITE BUFFER lengths are raw byte values (never 512B block counts)
-            uint32_t length = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6], writeBufSupReq.cdbUsageData[7],
-                                                  writeBufSupReq.cdbUsageData[8]);
+            uint32_t length  = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6], writeBufSupReq.cdbUsageData[7],
+                                                   writeBufSupReq.cdbUsageData[8]);
+            uint32_t minBits = UINT32_C(0);
+            while ((length & BIT0) == 0 && minBits < UINT32_C(0xFFFFFF))
+            {
+                length = length >> 1;
+                ++minBits;
+            }
             if (length == UINT32_C(0xFFFFFF) || length == 0)
             {
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                supportedModes->minSegmentSizeBytes = UINT32_C(0);
             }
             else
             {
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, length);
-                // the minimum is the lowest non-zero bit
-                uint32_t counter = UINT32_C(0);
-                while ((length & BIT0) == 0 && counter < UINT32_C(0xFFFFFF))
-                {
-                    length = length >> 1;
-                    ++counter;
-                }
-                fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, 1 << counter);
+                // the minimum is the lowest non-zero bit of the reported maximum
+                supportedModes->maxSegmentSizeBytes = length;
+                supportedModes->minSegmentSizeBytes = 1 << minBits;
             }
         }
         else
@@ -1718,25 +1687,32 @@ static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice
                 supportedModes->segmented = true;
                 // set the min/max segment size from the cmd information bitfield
                 // WRITE BUFFER lengths are raw byte values (never 512B block counts)
-                uint32_t length = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6], writeBufSupReq.cdbUsageData[7],
-                                                      writeBufSupReq.cdbUsageData[8]);
+                uint32_t length  = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6],
+                                                       writeBufSupReq.cdbUsageData[7],
+                                                       writeBufSupReq.cdbUsageData[8]);
+                uint32_t minBits = UINT32_C(0);
+                while ((length & BIT0) == 0 && minBits < UINT32_C(0xFFFFFF))
+                {
+                    length = length >> 1;
+                    ++minBits;
+                }
                 if (length == UINT32_C(0xFFFFFF) || length == 0)
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                    supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                    supportedModes->minSegmentSizeBytes = UINT32_C(0);
                 }
                 else
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, length);
-                    // the minimum is the lowest non-zero bit
-                    uint32_t counter = UINT32_C(0);
-                    while ((length & BIT0) == 0 && counter < UINT32_C(0xFFFFFF))
-                    {
-                        length = length >> 1;
-                        ++counter;
-                    }
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, 1 << counter);
+                    // the minimum is the lowest non-zero bit of the reported maximum
+                    supportedModes->maxSegmentSizeBytes = length;
+                    supportedModes->minSegmentSizeBytes = 1 << minBits;
                 }
+            }
+            writeBufSupReq.serviceAction = SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE;
+            writeBufSupport              = is_SCSI_Operation_Code_Supported(device, &writeBufSupReq);
+            if (writeBufSupport == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+            {
+                supportedModes->temporarySegmented = true;
             }
             writeBufSupReq.serviceAction = SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_DEFER;
             writeBufSupport              = is_SCSI_Operation_Code_Supported(device, &writeBufSupReq);
@@ -1744,25 +1720,26 @@ static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice
             {
                 supportedModes->deferred = true;
                 // set the min/max segment size from the cmd information bitfield
-                uint32_t length = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6], writeBufSupReq.cdbUsageData[7],
-                                                      writeBufSupReq.cdbUsageData[8]);
                 // WRITE BUFFER lengths are raw byte values (never 512B block counts)
+                uint32_t length  = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6],
+                                                       writeBufSupReq.cdbUsageData[7],
+                                                       writeBufSupReq.cdbUsageData[8]);
+                uint32_t minBits = UINT32_C(0);
+                while ((length & BIT0) == 0 && minBits < UINT32_C(0xFFFFFF))
+                {
+                    length = length >> 1;
+                    ++minBits;
+                }
                 if (length == UINT32_C(0xFFFFFF) || length == 0)
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                    supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                    supportedModes->minSegmentSizeBytes = UINT32_C(0);
                 }
                 else
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, length);
-                    // the minimum is the lowest non-zero bit
-                    uint32_t counter = UINT32_C(0);
-                    while ((length & BIT0) == 0 && counter < UINT32_C(0xFFFFFF))
-                    {
-                        length = length >> 1;
-                        ++counter;
-                    }
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, 1 << counter);
+                    // the minimum is the lowest non-zero bit of the reported maximum
+                    supportedModes->maxSegmentSizeBytes = length;
+                    supportedModes->minSegmentSizeBytes = 1 << minBits;
                 }
             }
             writeBufSupReq.serviceAction = SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER;
@@ -1772,25 +1749,32 @@ static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice
                 supportedModes->deferredSelectActivation = true;
                 // set the min/max segment size from the cmd information bitfield
                 // WRITE BUFFER lengths are raw byte values (never 512B block counts)
-                uint32_t length = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6], writeBufSupReq.cdbUsageData[7],
-                                                      writeBufSupReq.cdbUsageData[8]);
+                uint32_t length  = M_BytesTo4ByteValue(0, writeBufSupReq.cdbUsageData[6],
+                                                       writeBufSupReq.cdbUsageData[7],
+                                                       writeBufSupReq.cdbUsageData[8]);
+                uint32_t minBits = UINT32_C(0);
+                while ((length & BIT0) == 0 && minBits < UINT32_C(0xFFFFFF))
+                {
+                    length = length >> 1;
+                    ++minBits;
+                }
                 if (length == UINT32_C(0xFFFFFF) || length == 0)
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, UINT32_MAX);
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, UINT32_C(0));
+                    supportedModes->maxSegmentSizeBytes = UINT32_MAX;
+                    supportedModes->minSegmentSizeBytes = UINT32_C(0);
                 }
                 else
                 {
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, true, length);
-                    // the minimum is the lowest non-zero bit
-                    uint32_t counter = UINT32_C(0);
-                    while ((length & BIT0) == 0 && counter < UINT32_C(0xFFFFFF))
-                    {
-                        length = length >> 1;
-                        ++counter;
-                    }
-                    fwdl_Set_Segment_Size_Limit(supportedModes, FWDL_LEGACY_SEGMENT_UNITS_BYTES, false, 1 << counter);
+                    // the minimum is the lowest non-zero bit of the reported maximum
+                    supportedModes->maxSegmentSizeBytes = length;
+                    supportedModes->minSegmentSizeBytes = 1 << minBits;
                 }
+            }
+            writeBufSupReq.serviceAction = SCSI_WB_ACTIVATE_DEFERRED_MICROCODE;
+            writeBufSupport              = is_SCSI_Operation_Code_Supported(device, &writeBufSupReq);
+            if (writeBufSupport == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
+            {
+                supportedModes->activateDeferred = true;
             }
         }
     }
@@ -1803,18 +1787,18 @@ static eReturnValues get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(const tDevice
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static void get_SCSI_ReadBuffer_FWDL_Boundary(const tDevice* M_NONNULL      device,
-                                              ptrSupportedDLModes M_NONNULL supportedModes)
+static void get_SCSI_ReadBuffer_FWDL_Boundary(const tDevice* M_NONNULL       device,
+                                              ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     DECLARE_ZERO_INIT_ARRAY(uint8_t, offsetReq, 4);
     if (SUCCESS == scsi_Read_Buffer(device, 0x03, 0, 0, 4, offsetReq))
     {
-        supportedModes->driveOffsetBoundary        = offsetReq[0];
+        const uint8_t boundaryPower = offsetReq[0];
         supportedModes->driveOffsetBoundaryInBytes = 1; // start with this
-        if (supportedModes->driveOffsetBoundary > 0 && supportedModes->driveOffsetBoundary != 0xFF)
+        if (boundaryPower > 0 && boundaryPower != 0xFF)
         {
             uint16_t counter = UINT16_C(0);
-            while (counter < supportedModes->driveOffsetBoundary)
+            while (counter < boundaryPower)
             {
                 supportedModes->driveOffsetBoundaryInBytes = supportedModes->driveOffsetBoundaryInBytes << 1;
                 ++counter;
@@ -1831,20 +1815,18 @@ static void get_SCSI_ReadBuffer_FWDL_Boundary(const tDevice* M_NONNULL      devi
         if (strncmp(device->drive_info.T10_vendor_ident, "NVMe", 4) == 0)
         {
             supportedModes->driveOffsetBoundaryInBytes = UINT32_C(4096);
-            supportedModes->driveOffsetBoundary        = 12;
         }
         else
         {
             supportedModes->driveOffsetBoundaryInBytes = LEGACY_DRIVE_SEC_SIZE;
-            supportedModes->driveOffsetBoundary        = 9;
         }
     }
 }
 
 M_PARAM_RO(1)
 M_PARAM_WO(2)
-static void get_Seagate_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                  ptrSupportedDLModes M_NONNULL supportedModes)
+static void get_Seagate_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                  ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     // The code below is Seagate specific...should this be in Seagate Operations? - TJE
     eSeagateFamily family = is_Seagate_Family(device);
@@ -1882,9 +1864,29 @@ static void get_Seagate_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL      
 }
 
 M_PARAM_RO(1)
+static bool scsi_microcode_pending_activation(const tDevice* M_NONNULL device)
+{
+    DECLARE_ZERO_INIT_ARRAY(uint8_t, sensedata, SPC3_SENSE_LEN);
+
+    scsi_Request_Sense_Cmd(device, false, sensedata, SPC3_SENSE_LEN);
+
+    senseDataFields fields;
+    M_INITIALIZE_STRUCTURE(&fields, sizeof(senseDataFields));
+
+    get_Sense_Data_Fields(sensedata, SPC3_SENSE_LEN, &fields);
+
+    if (fields.scsiStatusCodes.asc == 0x00 && fields.scsiStatusCodes.ascq == 0x22)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+M_PARAM_RO(1)
 M_PARAM_WO(2)
-static eReturnValues get_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                   ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues get_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                   ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
     // before trying all the code below, look at the extended inquiry data page so see if the download modes are
@@ -1904,54 +1906,46 @@ static eReturnValues get_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL     
     get_SCSI_ReadBuffer_FWDL_Boundary(device, supportedModes);
 
     get_Seagate_SCSI_Supported_FWDL_Modes(device, supportedModes);
+
+    supportedModes->firmwareSlotInfo.firmwareSlotInfoValid = true;
+    supportedModes->firmwareSlotInfo.activeSlot            = 1;
+    supportedModes->firmwareSlotInfo.nextSlotToBeActivated = scsi_microcode_pending_activation(device) == true ? 1 : 0;
+    supportedModes->firmwareSlotInfo.numberOfSlots = 1;
+    if (0 != safe_strcpy(supportedModes->firmwareSlotInfo.slotRevisionInfo[0].revision, 9,
+                                     return_Device_Product_Revision(device)))
+    {
+        print_str("Error: failed to copy firmware slot revision during firmware download.\n");
+        return MEMORY_FAILURE;
+    }
+
+
     return ret;
 }
 
 M_PARAM_RO(1)
 M_PARAM_RW(2)
-static eReturnValues set_Recommended_FWDL_Mode(const tDevice* M_NONNULL      device,
-                                               ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues set_Recommended_FWDL_Mode(const tDevice* M_NONNULL       device,
+                                               ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
     // set the recommended download mode
     if (supportedModes->downloadMicrocodeSupported)
     {
-        // if version < 2 use these old lookup methods
-        if (supportedModes->version < SUPPORTED_FWDL_MODES_VERSION_V2)
+        // this function only ever receives the current layout (eFirmwareUpdateMode values);
+        // the old version < 2 eDownloadMode lookup went away with legacy in-place fills
+        supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE;
+        if (!supportedModes->deferred ||
+            device->drive_info.passThroughHacks.scsiHacks.writeBufferNoDeferredDownload)
         {
-            // start low and work up to most recommended
-            supportedModes->recommendedDownloadMode = C_CAST(eFirmwareUpdateMode, DL_FW_FULL);
-            if (supportedModes->segmented)
+            // even older ATA drives have no choice, so set these modes when needed
+            supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_SEGMENTED;
+            if (!supportedModes->segmented)
             {
-                supportedModes->recommendedDownloadMode = C_CAST(eFirmwareUpdateMode, DL_FW_SEGMENTED);
-            }
-            if (supportedModes->deferred &&
-                !device->drive_info.passThroughHacks.scsiHacks.writeBufferNoDeferredDownload)
-            {
-                supportedModes->recommendedDownloadMode = C_CAST(eFirmwareUpdateMode, DL_FW_DEFERRED);
+                supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_FULL;
             }
         }
-        else
-        {
-            supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE;
-            if (!supportedModes->deferred ||
-                device->drive_info.passThroughHacks.scsiHacks.writeBufferNoDeferredDownload)
-            {
-                // even older ATA drives have no choice, so set these modes when needed
-                supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_SEGMENTED;
-                if (!supportedModes->segmented)
-                {
-                    supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_FULL;
-                }
-            }
-        }
-        supportedModes->recommendedSegmentSize =
-            get_fwdl_segment_size(device, FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO, *supportedModes);
-        if (fwdl_modes_is_V3(supportedModes))
-        {
-            supportedModes->recommendedTransferSizeBytes =
-                C_CAST(uint32_t, supportedModes->recommendedSegmentSize) * UINT32_C(512);
-        }
+        supportedModes->recommendedTransferSizeBytes = get_fwdl_segment_size_for_microcode_V2(
+            device, FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO, supportedModes, UINT32_C(0));
     }
     else
     {
@@ -1962,30 +1956,63 @@ static eReturnValues set_Recommended_FWDL_Mode(const tDevice* M_NONNULL      dev
 
 M_PARAM_RO(1)
 M_PARAM_RW(2)
-OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                              ptrSupportedDLModes M_NONNULL supportedModes)
+static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                        ptrFwdlSupportedModes M_NONNULL supportedModes)
+{
+    switch (get_Device_DriveType(device))
+    {
+    case ATA_DRIVE:
+        get_ATA_Supported_FWDL_Modes(device, supportedModes);
+        break;
+    case NVME_DRIVE:
+        get_NVMe_Supported_FWDL_Modes(device, supportedModes);
+        break;
+    case SCSI_DRIVE:
+        get_SCSI_Supported_FWDL_Modes(device, supportedModes);
+        break;
+    default:
+        return NOT_SUPPORTED;
+    }
+    return set_Recommended_FWDL_Mode(device, supportedModes);
+}
+
+M_PARAM_RO(1)
+M_PARAM_RW(2)
+OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                              ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
     eReturnValues ret = SUCCESS;
+    // size, not version, is the primary discriminator: the current layout (version 1+) and the
+    // frozen legacy version 1 share a version number and only their sizes differ
+    const bool isCurrentLayout = supportedModes != M_NULLPTR &&
+                                 supportedModes->size >= sizeof(fwdlSupportedModes) &&
+                                 supportedModes->version >= FWDL_MODES_SUPPORTED_VERSION;
+    // the frozen legacy version 1 and 2 layouts are byte-identical in memory, so one check covers both
+    const bool isLegacyLayout = supportedModes != M_NULLPTR &&
+                                supportedModes->size == sizeof(supportedDLModes) &&
+                                supportedModes->version >= SUPPORTED_FWDL_MODES_VERSION_V1 &&
+                                supportedModes->version <= SUPPORTED_FWDL_MODES_VERSION_V2;
 
-    if (supportedModes != M_NULLPTR && supportedModes->version >= SUPPORTED_FWDL_MODES_VERSION_V1 &&
-        supportedModes->size >= sizeof(supportedDLModesV1))
+    if (isCurrentLayout)
     {
-        switch (get_Device_DriveType(device))
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, supportedModes);
+    }
+    else if (isLegacyLayout)
+    {
+        // discovery only ever fills the current layout; the legacy caller's view is translated
+        // back, since the fill paths must not write through a legacy-size structure
+        fwdlSupportedModes current;
+        M_INITIALIZE_STRUCTURE(&current, sizeof(current));
+        current.version = FWDL_MODES_SUPPORTED_VERSION;
+        current.size    = sizeof(fwdlSupportedModes);
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, &current);
+        if (ret == SUCCESS)
         {
-        case ATA_DRIVE:
-            ret = get_ATA_Supported_FWDL_Modes(device, supportedModes);
-            break;
-        case NVME_DRIVE:
-            ret = get_NVMe_Supported_FWDL_Modes(device, supportedModes);
-            break;
-        case SCSI_DRIVE:
-            ret = get_SCSI_Supported_FWDL_Modes(device, supportedModes);
-            break;
-        default:
-            ret = NOT_SUPPORTED;
-            break;
+            supportedDLModes legacy;
+            fwdl_Export_To_Legacy_V2(&current, supportedModes->version, &legacy);
+            M_IGNORE_SAFE_ERRNO_CALL(safe_memcpy(supportedModes, supportedModes->size, &legacy, sizeof(legacy)),
+                                     "Caller validated as a frozen version 1/2 layout, which is exactly this size");
         }
-        ret = set_Recommended_FWDL_Mode(device, supportedModes);
     }
     else
     {
@@ -1997,13 +2024,29 @@ OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_N
 
 M_PARAM_RO(1)
 M_PARAM_RO(2)
-OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                      ptrSupportedDLModes M_NONNULL supportedModes)
+OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
+                                                      ptrFwdlSupportedModes M_NONNULL supportedModes)
 {
+    // size, not version, is the primary discriminator: the current layout (version 1+) and the
+    // frozen legacy version 1 share a version number and only their sizes differ
+    const bool isCurrentLayout = supportedModes != M_NULLPTR &&
+                                 supportedModes->size >= sizeof(fwdlSupportedModes) &&
+                                 supportedModes->version >= FWDL_MODES_SUPPORTED_VERSION;
+    const bool isLegacyLayout = supportedModes != M_NULLPTR &&
+                                supportedModes->size == sizeof(supportedDLModes) &&
+                                supportedModes->version >= SUPPORTED_FWDL_MODES_VERSION_V1 &&
+                                supportedModes->version <= SUPPORTED_FWDL_MODES_VERSION_V2;
+    fwdlSupportedModes current;
 
-    if (supportedModes != M_NULLPTR && device != M_NULLPTR &&
-        supportedModes->version >= SUPPORTED_FWDL_MODES_VERSION_V1 &&
-        supportedModes->size >= sizeof(supportedDLModesV1))
+    if (isCurrentLayout)
+    {
+        current = *supportedModes;
+    }
+    else if (device == M_NULLPTR || !isLegacyLayout ||
+             !fwdl_Import_To_Current(device, &current, supportedModes, supportedModes->size))
+    {
+        return;
+    }
     {
         print_str("===Download Support information===\n");
         if (get_Device_InterfaceType(device) == USB_INTERFACE ||
@@ -2020,22 +2063,30 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL  
             printf("Firmware Revision: %s\n", device->drive_info.product_revision);
         }
         print_str("Modes Supported:\n");
-        if (supportedModes->downloadMicrocodeSupported)
+        if (current.downloadMicrocodeSupported)
         {
-            if (supportedModes->fullBuffer)
+            if (current.fullBuffer)
             {
                 print_str("\tFull\n");
             }
-            if (supportedModes->segmented)
+            if (current.temporaryFullBuffer)
+            {
+                print_str("\tTemporary (Full)\n");
+            }
+            if (current.segmented)
             {
                 print_str("\tSegmented");
-                if (supportedModes->seagateDeferredPowerCycleActivate)
+                if (current.seagateDeferredPowerCycleActivate)
                 {
                     print_str(" (requires power cycle to activate code)");
                 }
                 print_str("\n");
             }
-            if (supportedModes->deferred)
+            if (current.temporarySegmented)
+            {
+                print_str("\tTemporary (Segmented)\n");
+            }
+            if (current.deferred)
             {
                 if (get_Device_DriveType(device) == NVME_DRIVE)
                 {
@@ -2046,85 +2097,63 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL  
                     print_str("\tDeferred (Requires power cycle or activation command to activate)\n");
                 }
             }
-            if (supportedModes->deferredSelectActivation) // SAS Only
+            if (current.deferredSelectActivation) // SAS Only
             {
                 print_str("\tDeferred - Select activation events\n");
-                if (supportedModes->deferredPowerCycleActivationSupported ||
-                    supportedModes->deferredHardResetActivationSupported ||
-                    supportedModes->deferredVendorSpecificActivationSupported)
+                if (current.deferredPowerCycleActivationSupported ||
+                    current.deferredHardResetActivationSupported || current.deferredVendorSpecificActivationSupported)
                 {
                     print_str("\t    Supported Activation events:\n");
-                    if (supportedModes->deferredPowerCycleActivationSupported)
+                    if (current.deferredPowerCycleActivationSupported)
                     {
                         print_str("\t\tPower Cycle\n");
                     }
-                    if (supportedModes->deferredHardResetActivationSupported)
+                    if (current.deferredHardResetActivationSupported)
                     {
                         print_str("\t\tHard Reset\n");
                     }
-                    if (supportedModes->deferredVendorSpecificActivationSupported)
+                    if (current.deferredVendorSpecificActivationSupported)
                     {
                         print_str("\t\tVendor Specific\n");
                     }
                 }
             }
-            if (fwdl_modes_is_V3(supportedModes))
+            if (!current.activateDeferred)
             {
-                // V3: byte-valued limits are authoritative for V3 and later structures
-                if (supportedModes->maxSegmentSizeBytes == UINT32_MAX)
-                {
-                    print_str("Maximum Transfer Size (Bytes): No maximum\n");
-                }
-                else
-                {
-                    printf("Maximum Transfer Size (Bytes): %" PRIu32 "\n", supportedModes->maxSegmentSizeBytes);
-                }
-                if (supportedModes->minSegmentSizeBytes == 0)
-                {
-                    print_str("Minimum Transfer Size (Bytes): No minimum\n");
-                }
-                else
-                {
-                    printf("Minimum Transfer Size (Bytes): %" PRIu32 "\n", supportedModes->minSegmentSizeBytes);
-                }
-                if (supportedModes->recommendedTransferSizeBytes == 0)
-                {
-                    print_str("Recommended Transfer Size (Bytes): Not determinable\n");
-                }
-                else
-                {
-                    printf("Recommended Transfer Size (Bytes): %" PRIu32 "\n",
-                           supportedModes->recommendedTransferSizeBytes);
-                }
-                if (supportedModes->writeBuffer16Supported)
-                {
-                    print_str("Write Buffer 16 (64-bit offsets) supported: Yes\n");
-                }
+                print_str("\tNote: deferred mode cannot be activated with a command\n");
+            }
+            if (current.maxSegmentSizeBytes == UINT32_MAX)
+            {
+                print_str("Maximum Transfer Size (Bytes): No maximum\n");
             }
             else
             {
-                if (supportedModes->maxSegmentSize == UINT32_MAX)
-                {
-                    print_str("Maximum Segment Size (512B Blocks): No maximum\n");
-                }
-                else
-                {
-                    printf("Maximum Segment Size (512B Blocks): %" PRIu32 "\n", supportedModes->maxSegmentSize);
-                }
-                if (supportedModes->minSegmentSize == 0)
-                {
-                    print_str("Minimum Segment Size (512B Blocks): No minimum\n");
-                }
-                else
-                {
-                    printf("Minimum Segment Size (512B Blocks): %" PRIu32 "\n", supportedModes->minSegmentSize);
-                }
-                printf("Recommended Segment Size (512B Blocks): %" PRIu16 "\n",
-                       supportedModes->recommendedSegmentSize);
+                printf("Maximum Transfer Size (Bytes): %" PRIu32 "\n", current.maxSegmentSizeBytes);
+            }
+            if (current.minSegmentSizeBytes == 0)
+            {
+                print_str("Minimum Transfer Size (Bytes): No minimum\n");
+            }
+            else
+            {
+                printf("Minimum Transfer Size (Bytes): %" PRIu32 "\n", current.minSegmentSizeBytes);
+            }
+            if (current.recommendedTransferSizeBytes == 0)
+            {
+                print_str("Recommended Transfer Size (Bytes): Not determinable\n");
+            }
+            else
+            {
+                printf("Recommended Transfer Size (Bytes): %" PRIu32 "\n",
+                       current.recommendedTransferSizeBytes);
+            }
+            if (current.writeBuffer16Supported)
+            {
+                print_str("Write Buffer 16 (64-bit offsets) supported: Yes\n");
             }
             // additional drive requirements
-            printf("Buffer Offset required (Bytes): %" PRIu32 "\n", supportedModes->driveOffsetBoundaryInBytes);
-            switch (supportedModes->codeActivation)
+            printf("Buffer Offset required (Bytes): %" PRIu32 "\n", current.driveOffsetBoundaryInBytes);
+            switch (current.codeActivation)
             {
             case SCSI_MICROCODE_ACTIVATE_BEFORE_COMMAND_COMPLETION:
                 print_str(
@@ -2157,32 +2186,32 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL  
                 print_str("FW Updates affect all logical units.\n");
                 break;
             }*/
-            if (supportedModes->firmwareSlotInfo.firmwareSlotInfoValid)
+            if (current.firmwareSlotInfo.firmwareSlotInfoValid)
             {
                 print_str("Firmware Slot Info:\n");
-                for (uint8_t counter = UINT8_C(0); counter < supportedModes->firmwareSlotInfo.numberOfSlots; ++counter)
+                for (uint8_t counter = UINT8_C(0); counter < current.firmwareSlotInfo.numberOfSlots; ++counter)
                 {
 // slot number, read only?, active slot?, next active slot?, firmware revision in that slot
 #define FIRMWARE_SLOT_STRING_REVISION_LENGTH 14
                     DECLARE_ZERO_INIT_ARRAY(char, slotRevision, FIRMWARE_SLOT_STRING_REVISION_LENGTH);
                     printf("\tSlot %" PRIu8, counter + 1);
-                    if ((counter + 1) == 1 && supportedModes->firmwareSlotInfo.slot1ReadOnly)
+                    if ((counter + 1) == 1 && current.firmwareSlotInfo.slot1ReadOnly)
                     {
                         print_str(" (Read Only)");
                     }
-                    if ((counter + 1) == supportedModes->firmwareSlotInfo.activeSlot)
+                    if ((counter + 1) == current.firmwareSlotInfo.activeSlot)
                     {
                         print_str(" (Active)");
                     }
-                    if (supportedModes->firmwareSlotInfo.nextSlotToBeActivated != 0 &&
-                        (counter + 1) == supportedModes->firmwareSlotInfo.nextSlotToBeActivated)
+                    if (current.firmwareSlotInfo.nextSlotToBeActivated != 0 &&
+                        (counter + 1) == current.firmwareSlotInfo.nextSlotToBeActivated)
                     {
                         print_str(" (Next Active)");
                     }
-                    if (safe_strlen(supportedModes->firmwareSlotInfo.slotRevisionInfo[counter].revision))
+                    if (safe_strlen(current.firmwareSlotInfo.slotRevisionInfo[counter].revision))
                     {
                         if (0 != safe_strcpy(slotRevision, FIRMWARE_SLOT_STRING_REVISION_LENGTH,
-                                             supportedModes->firmwareSlotInfo.slotRevisionInfo[counter].revision))
+                                             current.firmwareSlotInfo.slotRevisionInfo[counter].revision))
                             M_UNLIKELY
                             {
                                 perror("Error copying firmware slot revision string");
@@ -2200,7 +2229,7 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL  
                 }
             }
         }
-        if (supportedModes->scsiInfoPossiblyIncomplete)
+        if (current.scsiInfoPossiblyIncomplete)
         {
             print_str("\nWARNING: FWDL Support information may be incomplete.\n");
             print_str("This can happen on old SCSI drives that don't allow\n");
@@ -2218,7 +2247,7 @@ enum {
 
 static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL device,
                                                      const uint32_t           currentUpdateLen,
-                                                     const supportedDLModes   fwdlSupport,
+                                                     const fwdlSupportedModes fwdlSupport,
                                                      const uint32_t           microcodelength)
 {
     uint32_t updateLen = currentUpdateLen;
@@ -2228,9 +2257,8 @@ static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL de
     }
     // Now, in Windows make further adjustments to work with Windows properly.
 #if defined(_WIN32)
-    // device minimum in bytes; the legacy field is 512B blocks, the V3+ field is already bytes
-    const uint32_t fwdlMinBytes = fwdl_modes_is_V3(&fwdlSupport) ? fwdlSupport.minSegmentSizeBytes
-                                                                : fwdlSupport.minSegmentSize * UINT32_C(512);
+    // device minimum transfer size, in bytes
+    const uint32_t fwdlMinBytes = fwdlSupport.minSegmentSizeBytes;
     // API must be supported AND microcode length itself must be able to fit the alignment for us to do anything worthwhile here.
     if (device->os_info.fwdlIOsupport.fwdlIOSupported && (device->os_info.fwdlIOsupport.payloadAlignment != 0 && microcodelength % device->os_info.fwdlIOsupport.payloadAlignment == 0))
     {
@@ -2328,37 +2356,13 @@ static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL de
     return updateLen;
 }
 
-//! \fn uint32_t fwdl_Round_Segment_Size_To_Boundary_V2(const tDevice* device, const uint32_t candidate, const supportedDLModes fwdlSupport)
-//! \brief (V2 - legacy block-unit fields) Rounds a segment size candidate down to the drive's
-//!        boundary requirement while keeping it valid against the device's minimum segment size.
+//! \fn uint32_t fwdl_Round_Segment_Size_To_Boundary(const tDevice* device, const uint32_t candidate, const fwdlSupportedModes fwdlSupport)
+//! \brief Rounds a segment size candidate down to the drive's boundary requirement while keeping
+//!        it valid against the device's minimum segment size.
 //! \return 0 if no valid alignment exists for the candidate.
-static uint32_t fwdl_Round_Segment_Size_To_Boundary_V2(const tDevice* M_NONNULL      device,
-                                                       const uint32_t                 candidate,
-                                                       const supportedDLModes         fwdlSupport)
-{
-    M_USE_UNUSED(device);
-    const uint32_t minBytes = fwdlSupport.minSegmentSize * UINT32_C(512);
-    const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
-    // largest multiple of the drive's boundary at or below candidate. The boundary is a
-    // device requirement whether it was device-reported, NVMe granularity-derived, or set
-    // from OS rules, so it must never be relaxed. If that multiple is 0 or below the
-    // device minimum, then NO multiple of this boundary exists in the valid range
-    // [minBytes, candidate], so no compliant segment size exists.
-    const uint32_t alignedTo = candidate - (candidate % boundary);
-    if (alignedTo > 0 && alignedTo >= minBytes)
-    {
-        return alignedTo;
-    }
-    return 0;
-}
-
-//! \fn uint32_t fwdl_Round_Segment_Size_To_Boundary_V3(const tDevice* device, const uint32_t candidate, const supportedDLModes fwdlSupport)
-//! \brief (V3 - byte-valued fields) V3 counterpart of fwdl_Round_Segment_Size_To_Boundary_V2, using the
-//!        byte-valued minimum transfer size from supportedDLModes V3 and later structures.
-//! \return 0 if no valid alignment exists for the candidate.
-static uint32_t fwdl_Round_Segment_Size_To_Boundary_V3(const tDevice* M_NONNULL      device,
-                                                       const uint32_t                 candidate,
-                                                       const supportedDLModes         fwdlSupport)
+static uint32_t fwdl_Round_Segment_Size_To_Boundary(const tDevice* M_NONNULL      device,
+                                                    const uint32_t                 candidate,
+                                                    const fwdlSupportedModes         fwdlSupport)
 {
     M_USE_UNUSED(device);
     const uint32_t minBytes = fwdlSupport.minSegmentSizeBytes;
@@ -2371,46 +2375,15 @@ static uint32_t fwdl_Round_Segment_Size_To_Boundary_V3(const tDevice* M_NONNULL 
     return 0;
 }
 
-//! \fn uint32_t fwdl_Pick_Compliant_Segment_Size_V2(uint32_t cap, uint32_t microcodelength, supportedDLModes fwdlSupport)
-//! \brief (V2 - legacy block-unit fields) Selects the largest boundary-aligned segment size at or below
-//!        cap with which microcodelength can be written such that every segment - including the partial
-//!        final segment, which is issued as its own download command - meets the device minimum segment
+//! \fn uint32_t fwdl_Pick_Compliant_Segment_Size(uint32_t cap, uint32_t microcodelength, const fwdlSupportedModes fwdlSupport)
+//! \brief Selects the largest boundary-aligned segment size at or below cap with which
+//!        microcodelength can be written such that every segment - including the partial final
+//!        segment, which is issued as its own download command - meets the device minimum segment
 //!        size.
 //! \return The compliant size, or 0 if no compliant size exists at or below cap.
-static uint32_t fwdl_Pick_Compliant_Segment_Size_V2(uint32_t           cap,
-                                                    uint32_t           microcodelength,
-                                                    const supportedDLModes fwdlSupport)
-{
-    const uint32_t minBytes = fwdlSupport.minSegmentSize * UINT32_C(512);
-    const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
-    uint32_t candidate       = cap - (cap % boundary);
-    // step down in boundary increments. As the final partial segment is its own command,
-    // its length (the remainder) must be 0 or at least the device minimum, just like a
-    // full segment.
-    while (candidate > 0 && candidate >= minBytes)
-    {
-        const uint32_t remainder = microcodelength % candidate;
-        if (remainder == 0 || remainder >= minBytes)
-        {
-            return candidate;
-        }
-        // stop before candidate - boundary would underflow below 0
-        if (candidate < boundary)
-        {
-            break;
-        }
-        candidate -= boundary;
-    }
-    return 0;
-}
-
-//! \fn uint32_t fwdl_Pick_Compliant_Segment_Size_V3(uint32_t cap, uint32_t microcodelength, supportedDLModes fwdlSupport)
-//! \brief (V3 - byte-valued fields) V3 counterpart of fwdl_Pick_Compliant_Segment_Size_V2 using the
-//!        byte-valued minimum transfer size.
-//! \return The compliant size, or 0 if no compliant size exists at or below cap.
-static uint32_t fwdl_Pick_Compliant_Segment_Size_V3(uint32_t             cap,
-                                                    uint32_t             microcodelength,
-                                                    const supportedDLModes fwdlSupport)
+static uint32_t fwdl_Pick_Compliant_Segment_Size(uint32_t             cap,
+                                                 uint32_t             microcodelength,
+                                                 const fwdlSupportedModes fwdlSupport)
 {
     const uint32_t minBytes = fwdlSupport.minSegmentSizeBytes;
     const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
@@ -2431,90 +2404,11 @@ static uint32_t fwdl_Pick_Compliant_Segment_Size_V3(uint32_t             cap,
     return 0;
 }
 
-static uint32_t get_fwdl_segment_size_from_dev_limits_V2(const tDevice* M_NONNULL device,
-                                                         supportedDLModes         fwdlSupport,
-                                                         uint32_t                 microcodelength)
+static uint32_t get_fwdl_segment_size_from_dev_limits(const tDevice* M_NONNULL    device,
+                                                      const fwdlSupportedModes    fwdlSupport,
+                                                      uint32_t                    microcodelength)
 {
-    uint32_t devXferSizeBytes = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
-    if (devXferSizeBytes == 0)
-    {
-        return 0;
-    }
-    uint32_t updateLen = 0;
-    if (fwdlSupport.minSegmentSize == 0 && fwdlSupport.maxSegmentSize == UINT32_MAX)
-    {
-        // No minimum or maximum required by the device, so make sure this will simply "just work"
-        updateLen = devXferSizeBytes;
-        if (microcodelength > 0)
-        {
-            // check how many segments this will need to do the full update
-            // Attempt to choose a size that leaves no remainder if easy to adjust for...may or may not be possible
-            // use driveOffsetBoundaryInBytes from fwdlSupport to make sure this makes sense.
-            // This is mostly for SAS since it may not be 512 aligned like SATA requires or 4K aligned like NVMe requires
-            if (microcodelength % updateLen == 0)
-            {
-                // no adjustment needed, but fall through to the boundary alignment check below
-            }
-            else
-            {
-                // find a length that more evenly divides the microcodelength
-                if (microcodelength < updateLen)
-                {
-                    updateLen = microcodelength;
-                }
-                else
-                {
-                    uint32_t segmentCount = microcodelength / updateLen;
-                    uint32_t adjusted = microcodelength / segmentCount;
-                    if (adjusted <= updateLen)
-                    {
-                        updateLen = adjusted; // only ever shrinks
-                    }
-                }
-            }
-        }
-    }
-    else
-    {
-        // First evaluate min/max requirements (if they exist)
-        if ((fwdlSupport.minSegmentSize * 512) > devXferSizeBytes)
-        {
-            // the minimum requirement is greater than what is possible. This is not supportable on this OS/device combo.
-            // So return a 0 to indicate this issue.
-            return 0;
-        }
-        else
-        {
-            updateLen = M_Min(fwdlSupport.maxSegmentSize * 512, devXferSizeBytes);
-        }
-        if (microcodelength > 0)
-        {
-            // Since we know the actual microcode length, pick a segment size such that both the
-            // full segments and the partial final segment meet the device min/max requirements.
-            // Shrinking by the remainder alone is not enough, as it can leave the final segment
-            // (or even the new full segments) smaller than the device minimum.
-            updateLen = fwdl_Pick_Compliant_Segment_Size_V2(updateLen, microcodelength, fwdlSupport);
-        }
-    }
-    // The file itself is never padded or modified - only the per-segment transfer size is adjusted here.
-    // The math above can produce a size that is not aligned to the device's boundary requirement
-    // (2^driveOffsetBoundary: 512 for SATA, 4K for NVMe, 2/512/4K for SAS), so round the segment
-    // size DOWN to it. The partial final segment is issued separately by the download code, so
-    // only the full segments need to be boundary aligned.
-    if (updateLen > 0)
-    {
-        updateLen = fwdl_Round_Segment_Size_To_Boundary_V2(device, updateLen, fwdlSupport);
-    }
-    return updateLen;
-}
-
-static uint32_t get_fwdl_segment_size_from_dev_limits_V3(const tDevice* M_NONNULL device,
-                                                         supportedDLModes         fwdlSupport,
-                                                         uint32_t                 microcodelength)
-{
-    // V3 byte-valued limits: min in bytes (0 = none), max in bytes (UINT32_MAX = none).
-    // Unlike the V2 legacy path, the SCSI discovery quirk (raw byte values in the block-unit fields)
-    // cannot leak in, which is the whole point of the byte-valued fields.
+    // limits are byte-valued: min in bytes (0 = none), max in bytes (UINT32_MAX = none)
     uint32_t devXferSizeBytes = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
     if (devXferSizeBytes == 0)
     {
@@ -2529,7 +2423,7 @@ static uint32_t get_fwdl_segment_size_from_dev_limits_V3(const tDevice* M_NONNUL
         updateLen = devXferSizeBytes;
         if (microcodelength > 0)
         {
-            // same remainder-nice-fit adjustment as the V2 variant
+            // find a length that divides the microcodelength more evenly when easy to adjust
             if (microcodelength % updateLen == 0)
             {
                 // no adjustment needed, but fall through to the boundary alignment check below
@@ -2565,57 +2459,134 @@ static uint32_t get_fwdl_segment_size_from_dev_limits_V3(const tDevice* M_NONNUL
         if (microcodelength > 0)
         {
             // pick a size such that both full segments and the partial final segment meet the device min/max
-            updateLen = fwdl_Pick_Compliant_Segment_Size_V3(updateLen, microcodelength, fwdlSupport);
+            updateLen = fwdl_Pick_Compliant_Segment_Size(updateLen, microcodelength, fwdlSupport);
         }
     }
-    // round DOWN to the device's boundary requirement, same as the V2 variant
+    // round DOWN to the device's boundary requirement
     if (updateLen > 0)
     {
-        updateLen = fwdl_Round_Segment_Size_To_Boundary_V3(device, updateLen, fwdlSupport);
+        updateLen = fwdl_Round_Segment_Size_To_Boundary(device, updateLen, fwdlSupport);
     }
     return updateLen;
 }
 
-M_PARAM_RO(1)
-OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode(const tDevice* M_NONNULL device,
-                                                      uint32_t                 requestedSize,
-                                                      supportedDLModes         fwdlSupport,
-                                                      uint32_t                 microcodelength)
+static uint32_t fwdl_Get_Segment_Size_For_Microcode_ByValue(const tDevice* M_NONNULL device,
+                                                            uint32_t                 requestedSize,
+                                                            fwdlSupportedModes       fwdlSupport,
+                                                            uint32_t                 microcodelength)
 {
     uint32_t updateLen = requestedSize;
-    // V3 and later structures carry the device limits in bytes; older ones use the legacy
-    // block-unit fields (whose unit is protocol-dependent for them)
-    const bool v3Limits = fwdl_modes_is_V3(&fwdlSupport);
     // Always allow overriding this automatic mode with the user's requested size!
     if (requestedSize == FIRMWARE_UPDATE_SEGMENT_SIZE_AUTO)
     {
-        updateLen = v3Limits ? get_fwdl_segment_size_from_dev_limits_V3(device, fwdlSupport, microcodelength)
-                             : get_fwdl_segment_size_from_dev_limits_V2(device, fwdlSupport, microcodelength);
-
+        updateLen = get_fwdl_segment_size_from_dev_limits(device, fwdlSupport, microcodelength);
         updateLen = get_fwdl_segment_size_from_os_limits(device, updateLen, fwdlSupport, microcodelength);
-        // OS limits may shrink the size further (or replace it), which can leave a segment
-        // below the device minimum. When that happens, re-derive a compliant size at or below
-        // the OS-allowed cap; a 0 result aborts the download with TRANSFER_SIZE_UNAVAILABLE.
-        if (updateLen > 0 && microcodelength > 0)
+        // OS limit handling can shrink the size (Windows API max) or leave it not a multiple of
+        // the drive's offset boundary (payload-alignment trims). When the size is below the
+        // device minimum, leaves the final partial segment under the minimum, or violates the
+        // boundary, re-derive a compliant size at or below the OS-allowed cap. With an unknown
+        // microcode length (0) the remainder check is a no-op and only the boundary and minimum
+        // compliance apply. A 0 result aborts the download with TRANSFER_SIZE_UNAVAILABLE.
+        if (updateLen > 0)
         {
-            const uint32_t minBytes = v3Limits ? fwdlSupport.minSegmentSizeBytes
-                                               : fwdlSupport.minSegmentSize * UINT32_C(512);
+            const uint32_t minBytes = fwdlSupport.minSegmentSizeBytes;
+            const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
             const uint32_t remainder = microcodelength % updateLen;
-            if (updateLen < minBytes || (remainder != 0 && remainder < minBytes))
+            if (updateLen < minBytes || (remainder != 0 && remainder < minBytes) || updateLen % boundary != 0)
             {
-                updateLen = v3Limits ? fwdl_Pick_Compliant_Segment_Size_V3(updateLen, microcodelength, fwdlSupport)
-                                     : fwdl_Pick_Compliant_Segment_Size_V2(updateLen, microcodelength,
-                                                                           fwdlSupport);
+                updateLen = fwdl_Pick_Compliant_Segment_Size(updateLen, microcodelength, fwdlSupport);
             }
         }
     }
     return updateLen;
 }
 
+//! \brief Calculates the appropriate transfer size for segmented and deferred download modes.
+//! \deprecated Legacy ABI: \a fwdlSupport is passed by value and the parameter is frozen at the
+//! version 2 layout so already-compiled callers keep a compatible argument size. The frozen
+//! layout is translated into the current layout before sizing, so results match the pointer-based
+//! replacement. Use get_fwdl_segment_size_for_microcode_V2() instead.
+M_DEPRECATED_REASON("Legacy ABI: fwdlSupport is passed by value in the frozen version 2 layout; use get_fwdl_segment_size_for_microcode_V2() instead.")
+M_PARAM_RO(1)
+OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode(const tDevice* M_NONNULL device,
+                                                      uint32_t                 requestedSize,
+                                                      supportedDLModes         fwdlSupport,
+                                                      uint32_t                 microcodelength)
+{
+    // the frozen version 2 layout is translated into the current layout, then the normal
+    // sizing code runs against it
+    fwdlSupportedModes current;
+    if (!fwdl_Import_To_Current(device, &current, &fwdlSupport, sizeof(supportedDLModes)))
+    {
+        return 0;
+    }
+    return get_fwdl_segment_size_for_microcode_V2(device, requestedSize, &current, microcodelength);
+}
+
+M_PARAM_RO(1)
+M_PARAM_RO(3)
+OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode_V2(const tDevice* M_NONNULL device,
+                                                      uint32_t                 requestedSize,
+                                                      const ptrFwdlSupportedModes M_NONNULL fwdlSupport,
+                                                      uint32_t                 microcodelength)
+{
+    if (fwdlSupport == M_NULLPTR || fwdlSupport->size < sizeof(supportedDLModesV1) ||
+        fwdlSupport->version < SUPPORTED_FWDL_MODES_VERSION_V1)
+    {
+        return 0;
+    }
+    // size, not version, is the discriminator: the current layout (version 1+) and the frozen
+    // legacy version 1 share a version number. The full copy only runs once the sizes match, so
+    // a legacy-sized caller's structure is never read past its bounds.
+    fwdlSupportedModes current;
+    M_INITIALIZE_STRUCTURE(&current, sizeof(current));
+    if (fwdlSupport->size >= sizeof(fwdlSupportedModes) &&
+        fwdlSupport->version >= FWDL_MODES_SUPPORTED_VERSION)
+    {
+        current = *fwdlSupport;
+    }
+    else if (!fwdl_Import_To_Current(device, &current, fwdlSupport, fwdlSupport->size))
+    {
+        return 0;
+    }
+    return fwdl_Get_Segment_Size_For_Microcode_ByValue(device, requestedSize, current, microcodelength);
+}
+
+//! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
+//! firmware download segment size that should work best with the given input values on this
+//! specific device.
+//! \deprecated Legacy ABI: \a fwdlSupport is passed by value and the parameter is frozen at the
+//! version 2 layout so already-compiled callers keep a compatible argument size. Use
+//! get_fwdl_segment_size_V2() instead.
+M_DEPRECATED_REASON("Legacy ABI: fwdlSupport is passed by value in the frozen version 2 layout; use get_fwdl_segment_size_V2() instead.")
 M_PARAM_RO(1)
 OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size(const tDevice* M_NONNULL device,
                                                       uint16_t                 requestedSize,
                                                       supportedDLModes         fwdlSupport)
 {
-    return M_STATIC_CAST(uint16_t, get_fwdl_segment_size_for_microcode(device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), fwdlSupport, 0) / UINT32_C(512));
+    // the frozen version 2 layout is translated into the current layout first
+    fwdlSupportedModes current;
+    if (!fwdl_Import_To_Current(device, &current, &fwdlSupport, sizeof(supportedDLModes)))
+    {
+        return 0;
+    }
+    // call the current API directly to avoid self-deprecation warnings in this translation unit
+    return M_STATIC_CAST(
+        uint16_t,
+        get_fwdl_segment_size_for_microcode_V2(
+            device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), &current, 0) /
+            UINT32_C(512));
+}
+
+M_PARAM_RO(1)
+M_PARAM_RO(3)
+OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size_V2(const tDevice* M_NONNULL device,
+                                                          uint16_t                 requestedSize,
+                                                          const ptrFwdlSupportedModes M_NONNULL fwdlSupport)
+{
+    return M_STATIC_CAST(
+        uint16_t,
+        get_fwdl_segment_size_for_microcode_V2(
+            device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), fwdlSupport, 0) /
+            UINT32_C(512));
 }

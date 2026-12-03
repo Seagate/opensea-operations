@@ -7570,10 +7570,10 @@ static eReturnValues get_SCSI_Report_Op_Codes_Data(const tDevice* M_NONNULL     
                 }
 
                 // check write buffer (firmware download) call info firmware download.h for this information.
-                supportedDLModes supportedDLModes;
-                M_INITIALIZE_STRUCTURE(&supportedDLModes, sizeof(supportedDLModes));
-                supportedDLModes.size    = sizeof(supportedDLModes);
-                supportedDLModes.version = SUPPORTED_FWDL_MODES_VERSION;
+                fwdlSupportedModes supportedDLModes;
+                M_INITIALIZE_STRUCTURE(&supportedDLModes, sizeof(fwdlSupportedModes));
+                supportedDLModes.size    = sizeof(fwdlSupportedModes);
+                supportedDLModes.version = FWDL_MODES_SUPPORTED_VERSION;
                 // change the device type to scsi before we enter here! Doing this so that --satinfo is correct!
                 const eDriveType tempDevType                          = get_Device_DriveType(device);
                 M_CONST_CAST(tDevice*, device)->drive_info.drive_type = SCSI_DRIVE;
