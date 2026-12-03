@@ -330,6 +330,10 @@ extern "C"
     //!   This MUST be non-M_NULLPTR when saveToFile = false \param dataSize - size of the buffer that ptrData points
     //!   to. This should be at least 256K for the small data set. \param [in] filePath = pointer to the path where this
     //!   log should be generated. Use M_NULLPTR for current working directory.
+    //!   \param transferSizeBytes - 0 selects the discovered limit rounded down to a 512-byte multiple,
+    //!   or 512 bytes if the limit is smaller. An explicit ATA size must be a multiple of 512 bytes;
+    //!   explicit SCSI and NVMe sizes are rounded up to a 512-byte multiple. Sizes that cannot
+    //!   be rounded up without overflowing are rejected with BAD_PARAMETER.
     //!
     //  Exit:
     //!   \return VOID
