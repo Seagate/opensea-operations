@@ -225,6 +225,7 @@ extern "C"
     //!   available.
     //  Exit:
     //!   \return SUCCESS = success, !SUCCESS = see error code, something went wrong
+    //!   \retval UNKNOWN if SCSI sense data does not describe a recognized status.
     //
     //-----------------------------------------------------------------------------
     M_PARAM_RO(1)
