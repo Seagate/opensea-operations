@@ -1390,12 +1390,6 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
         }
 
         uint32_t increment = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_DEFAULT);
-        // discovery can report 0 or below the minimum page size; fall back to a single page
-        // transfer so the pull still works rather than aborting
-        if (increment < ATA_LOG_PAGE_LEN_BYTES)
-        {
-            increment = ATA_LOG_PAGE_LEN_BYTES;
-        }
         if (transferSizeBytes != 0)
         {
             increment = transferSizeBytes; // use the user selected size (if it's non-zero)
@@ -1871,7 +1865,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                 return BAD_PARAMETER;
             }
             logFromGPL = true;
-            for (currentPage = UINT16_C(0); currentPage < numberOfLogPages; currentPage += pagesToReadAtATime)
+            // Advance by the actual chunk, which is capped at the remaining pages.
+            for (currentPage = UINT16_C(0); currentPage < numberOfLogPages; currentPage += pagesToReadNow)
             {
                 ret            = SUCCESS; // assume success
                 pagesToReadNow = C_CAST(uint16_t, M_Min(numberOfLogPages - currentPage, pagesToReadAtATime));
@@ -2450,6 +2445,11 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_VPD(const tDevice* M_NONNULL devic
     return ret;
 }
 
+static uint32_t telemetry_Default_Transfer_Size(uint32_t discoveredSize)
+{
+    return M_Max(ATA_LOG_PAGE_LEN_BYTES, uint32_round_down_power2(discoveredSize, ATA_LOG_PAGE_LEN_BYTES));
+}
+
 M_PARAM_RO(1)
 M_NONNULL_IF_NONZERO_PARAM(5, 6)
 M_PARAM_WO_SIZE(5, 6)
@@ -2529,13 +2529,8 @@ static eReturnValues ata_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 uint16_t reportedLargeSize  = UINT16_C(0);
                 uint16_t islPullingSize     = UINT16_C(0);
                 uint16_t pageNumber         = UINT16_C(0); // keep track of the current page we are reading/saving
-                uint32_t pullChunkSize = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
-                // discovery can report 0 or below the minimum log page size; fall back to a single
-                // page transfer so the pull still works rather than aborting
-                if (pullChunkSize < ATA_LOG_PAGE_LEN_BYTES)
-                {
-                    pullChunkSize = ATA_LOG_PAGE_LEN_BYTES;
-                }
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
@@ -2772,6 +2767,10 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
     // Round up so an off-by-a-bit size never fails. LEGACY_DRIVE_SEC_SIZE must stay a power of two.
     if (transferSizeBytes)
     {
+        if (transferSizeBytes > UINT32_MAX - (LEGACY_DRIVE_SEC_SIZE - 1))
+        {
+            return BAD_PARAMETER;
+        }
         transferSizeBytes = unsigned_int_round_up_power2(transferSizeBytes, LEGACY_DRIVE_SEC_SIZE);
     }
     uint8_t* dataBuffer = M_REINTERPRET_CAST(
@@ -2851,13 +2850,8 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
             if (SUCCESS == scsi_Read_Buffer(device, SCSI_RB_ERROR_HISTORY, islLogToPull, pageNumber,
                                             LEGACY_DRIVE_SEC_SIZE, dataBuffer))
             {
-                uint32_t pullChunkSize = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_DEFAULT);
-                // discovery can report 0 or below the minimum page size; fall back to a single page
-                // transfer so the pull still works rather than aborting
-                if (pullChunkSize < ATA_LOG_PAGE_LEN_BYTES)
-                {
-                    pullChunkSize = ATA_LOG_PAGE_LEN_BYTES;
-                }
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_DEFAULT));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
@@ -3123,6 +3117,10 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
     // Round up so an off-by-a-bit size never fails. LEGACY_DRIVE_SEC_SIZE must stay a power of two.
     if (transferSizeBytes)
     {
+        if (transferSizeBytes > UINT32_MAX - (LEGACY_DRIVE_SEC_SIZE - 1))
+        {
+            return BAD_PARAMETER;
+        }
         transferSizeBytes = unsigned_int_round_up_power2(transferSizeBytes, LEGACY_DRIVE_SEC_SIZE);
     }
     uint8_t* dataBuffer = M_REINTERPRET_CAST(
@@ -3192,13 +3190,8 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 uint32_t reportedXLargeSize = UINT32_C(0);
                 uint32_t islPullingSize     = UINT32_C(0);
                 uint32_t pageNumber         = UINT32_C(0); // keep track of the offset we are reading/saving
-                uint32_t pullChunkSize = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
-                // discovery can report 0 or below the minimum page size; fall back to a single page
-                // transfer so the pull still works rather than aborting
-                if (pullChunkSize < ATA_LOG_PAGE_LEN_BYTES)
-                {
-                    pullChunkSize = ATA_LOG_PAGE_LEN_BYTES;
-                }
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
