@@ -80,6 +80,8 @@ extern "C"
         uint8_t* M_NULLABLE firmwareFileMem; //!< pointer to the firmware file read into memory to send to the drive.
         uint32_t firmwareMemoryLength;       //!< length of the memory the firmware file was read into. This should be a
                                              //!< multiple of the drive's reported offset boundary. Typically 512 or 4K bytes.
+                                             //!< ATA image lengths must be a multiple of 512 bytes;
+                                             //!< NVMe image lengths must be a multiple of 4 bytes.
         uint64_t avgSegmentDlTime;           //!< stores the average segment time for the download on completion
         uint64_t activateFWTime; //!< stores the amount of time it took to issue the last segment and activate the new
                                  //!< code (on segmented). On deferred this is only the time to activate.
@@ -106,17 +108,29 @@ extern "C"
                                    //!< modes. Authoritative for V4 consumers of the new library; use
                                    //!< set_firmwareUpdateSegmentSize() so the legacy segmentSize field is kept
                                    //!< in sync for older libraries (which ignore this field and read
-                                   //!< segmentSize). \since V4
+                                   //!< segmentSize). ATA segment sizes must be a multiple of 512 bytes;
+                                   //!< NVMe segment sizes must be a multiple of 4 bytes. \since V4
     } firmwareUpdateData;
 
     //! \brief This function takes a tDevice with a \a firmwareUpdateData structure that specifies how to
     //! perform the firmware update. See the \a firmwareUpdateData structure for details on the update parameters.
+    //! \note SCSI downloads currently use WRITE BUFFER(10), whose offset and transfer length fields are
+    //! limited to 0xFFFFFF bytes. ATA images are limited to 65535 512-byte sectors.
+    //! Images and segments larger than these limits are rejected.
+    //! In automatic mode, when SCSI mode Dh is selected without reported activation-command support,
+    //! all advertised activation events are selected. Firmware may activate on any of those events;
+    //! the meaning of a vendor-specific event is device-dependent.
     //! \param[in] device = file descriptor
     //! \param[in,out] options = pointer to struct with all the needed options for sending a firmware download.
     //! Updated on completion with the actual segment size used and timing information.
     //! \retval SUCCESS on successful completion
     //! \retval FAILURE is failed to update firmware or a command segment failed to issue
     //! \retval NOT_SUPPORTED firmware update is not supported on the device or the device reported the firmware is incompatible.
+    //! \retval POWER_CYCLE_REQUIRED activation requires a power cycle, or an automatic deferred download completed
+    //! without reported activation-command support. In the latter case, activation after a power cycle is not guaranteed.
+    //! \retval BAD_PARAMETER if an ATA or NVMe image or explicitly requested segment size is not aligned.
+    //! \retval TRANSFER_SIZE_UNAVAILABLE if the image or selected segment exceeds a command limit,
+    //! or no usable automatic segment size can be selected.
     M_PARAM_RO(1)
     M_PARAM_RW(2)
     OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL      device,
@@ -175,6 +189,8 @@ extern "C"
     //! \details This layout is FROZEN for ABI compatibility: the legacy by-value segment size
     //! selectors take this exact layout so that already-compiled callers keep a compatible
     //! argument size even though the current structure has grown.
+    //! Legacy APIs accept only this exact size and versions 1 or 2. Larger sizes or newer
+    //! versions require the current \a fwdlSupportedModes layout and _V2 APIs.
     //! \deprecated Do not use. New code should use the current \a fwdlSupportedModes (
     //! FWDL_MODES_SUPPORTED_VERSION) structure with the pointer-based _V2 selectors.
     //! \note No compiler deprecation attribute here: MSVC C does not support one on types.
@@ -226,13 +242,13 @@ extern "C"
 //! \brief Version number for the current supported download modes structure
 //! (\a fwdlSupportedModes), on its own version line independent of the legacy
 //! \a SUPPORTED_FWDL_MODES_VERSION. The value is carried in the structure's \a version field;
-//! \a size is the primary layout discriminator, since version numbers overlap with the
-//! frozen legacy layouts.
-#define FWDL_MODES_SUPPORTED_VERSION 1
+//! \a size and \a version identify the layout.
+//! \note Defined starting at 3 to ensure difference from legacy structure above
+#define FWDL_MODES_SUPPORTED_VERSION 3
 
 
     //! \brief Structure representing the supported download modes by a device.
-    //! \details Current-layout replacement for the removed \a supportedDLModes typedef. The structure is
+    //! \details Current-layout replacement for the frozen \a supportedDLModes typedef. The structure is
     //! versioned purely through its \a version and \a size fields; the type name carries no version
     //! suffix so a future rework never collides with a stale number. Segment size limits are byte-valued
     //! only - the legacy 512B block-unit fields from the older layouts are gone, and legacy (frozen)
@@ -267,17 +283,19 @@ extern "C"
         bool     writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command (64-bit offsets)
                                           //!< is supported for firmware updates. This allows for much larger firmware
                                           //!< images than the 10-byte version of the command.
+        uint8_t reservedByte; //!< Reserved for future use, should be set to 0.
         uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum.
         uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum.
         uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not determinable.
-        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. Segment offsets and sizes must
-                                              //!< be multiples of this value.
+        uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. Automatic selection aligns
+                                              //!< segment sizes to this boundary; a final SCSI segment may be shorter.
         eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode for this device
                                                          //!< and the OS currently in use.
         SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles the activation
                                                  //!< of new microcode on FULL and Segmented modes.
         eMLU multipleLogicalUnitsAffected;      //! This will only be set for multi-lun devices (SAS). NVMe will set this since firmware updates affect all namespaces on the controller
         firmwareSlotInfo firmwareSlotInfo; //! NVMe firmware slot info. This may be unused on SAS/SATA or populate only a couple fields since these interfaces do not support multiple firmware slots.
+        uint8_t padBytes[3]; //!< Padding to align the structure to 4 bytes after the firmwareslot info.
     } fwdlSupportedModes, *ptrFwdlSupportedModes;
 
     //! \brief Sets the firmware download segment/transfer size on a version 4
@@ -291,10 +309,19 @@ extern "C"
     OPENSEA_OPERATIONS_API void set_firmwareUpdateSegmentSize(firmwareUpdateData* M_NONNULL options,
                                                               uint32_t             segmentSizeBytes);
 
-    //! \brief This function will print out the supported firmware information reported by the drive.
+    //! \brief Discovers firmware download support using the frozen legacy layout.
+    //! \deprecated Use get_Supported_FWDL_Modes_V2() with \a fwdlSupportedModes.
+    M_DEPRECATED_REASON("Use get_Supported_FWDL_Modes_V2() with fwdlSupportedModes instead.")
+    M_PARAM_RO(1)
+    M_PARAM_RW(2)
+    OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL device,
+                                                                  ptrSupportedDLModes M_NONNULL supportedModes);
+
+    //! \brief Discovers the supported firmware information reported by the drive.
     //! \note For SAS/SCSI, this may not be accurate on older products that don't support the "report supported
     //! operation codes" command or do not return very good information on the supported "write buffer" modes as
     //! allowed in newer specifications on the extended inquiry VPD page.
+    //! SCSI segment limits inferred from CDB usage data are estimates, not necessarily actual device limits.
     //! \param[in] device tDevice to query
     //! \param[in] supportedModes pointer to a \a fwdlSupportedModes structure that will be filled in with valid
     //! information if this function completes successfully. Frozen version 1 and 2 structures are
@@ -304,8 +331,16 @@ extern "C"
     //! \retval NOT_SUPPORTED if the device does not support getting this information
     M_PARAM_RO(1)
     M_PARAM_RW(2)
-    OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                                  ptrFwdlSupportedModes M_NONNULL supportedModes);
+    OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes_V2(const tDevice* M_NONNULL      device,
+                                                                     ptrFwdlSupportedModes M_NONNULL supportedModes);
+
+    //! \brief Prints firmware download support using the frozen legacy layout.
+    //! \deprecated Use show_Supported_FWDL_Modes_V2() with \a fwdlSupportedModes.
+    M_DEPRECATED_REASON("Use show_Supported_FWDL_Modes_V2() with fwdlSupportedModes instead.")
+    M_PARAM_RO(1)
+    M_PARAM_RO(2)
+    OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL device,
+                                                          ptrSupportedDLModes M_NONNULL supportedModes);
 
     //! \brief This function will print out the supported firmware information reported by the drive to stdout.
     //! \param[in] device tDevice used for the support query
@@ -314,8 +349,8 @@ extern "C"
     //! internally) that has been filled in with valid information.
     M_PARAM_RO(1)
     M_PARAM_RO(2)
-    OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL      device,
-                                                          ptrFwdlSupportedModes M_NONNULL supportedModes);
+    OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes_V2(const tDevice* M_NONNULL      device,
+                                                             ptrFwdlSupportedModes M_NONNULL supportedModes);
 
     //! \brief Calculates the appropriate transfer size for segmented and deferred download modes
     //! \details Uses what the device reports as well as the OS and driver to attempt to choose a
@@ -344,10 +379,13 @@ extern "C"
     //! modes are passed by pointer, so the current \a fwdlSupportedModes layout and the frozen
     //! version 1 and 2 layouts are all accepted based on their \a size and \a version fields (the
     //! parameter is declared as a \a ptrFwdlSupportedModes pointer; \a size is the primary layout
-    //! discriminator, with \a version as a secondary check since version numbers overlap between
-    //! the current layout and the frozen legacy version 1). The \c _V2 suffix marks the second
+    //! discriminator, with \a version as a secondary check). The \c _V2 suffix marks the second
     //! generation of this function (pointer-based, any supported layout) - it is not a
     //! supported-modes structure version.
+    //! Automatic selection caps ATA transfers on non-IDE interfaces at 255 512-byte blocks
+    //! unless the always-use-TPSIU passthrough hack is enabled. Explicit overrides are unchanged.
+    //! On Windows, automatic selection meets both device and firmware API alignment when possible.
+    //! ATA and SCSI may use passthrough if the API limits cannot be met; NVMe returns 0 instead.
     //! \param[in] device = pointer to the device structure
     //! \param[in] requestedSize = the requested transfer size in bytes. If non-zero this is the returned value. AKA an override to auto-detection
     //! \param[in] fwdlSupport = pointer to a supported download modes structure with valid info for the device
