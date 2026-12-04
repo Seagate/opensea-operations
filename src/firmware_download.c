@@ -327,6 +327,185 @@ static void deferred_download_compat_warning(const tDevice* M_NONNULL device)
     }
 }
 
+static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(
+    const tDevice* M_NONNULL device, ptrFwdlSupportedModes M_NONNULL supportedModes,
+    uint32_t* M_NULLABLE writeBuffer10Modes, uint32_t* M_NULLABLE writeBuffer16Modes);
+
+typedef struct s_fwdlSCSICommandModes
+{
+    uint32_t writeBuffer10Modes;
+    uint32_t writeBuffer16Modes;
+    bool reportAllValid;
+} fwdlSCSICommandModes;
+
+static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL device,
+                                                        ptrFwdlSupportedModes M_NONNULL supportedModes,
+                                                        fwdlSCSICommandModes* M_NULLABLE scsiModes);
+
+static eSCSICmdSupport fwdl_SCSI_Write_Buffer_Mode_Support(const tDevice* M_NONNULL device,
+                                                            uint8_t opcode, eWriteBufferMode mode,
+                                                            const fwdlSCSICommandModes* M_NULLABLE scsiModes)
+{
+    const uint32_t modeBit = UINT32_C(1) << mode;
+    if (scsiModes != M_NULLPTR &&
+        ((opcode == WRITE_BUFFER_16_CMD ? scsiModes->writeBuffer16Modes : scsiModes->writeBuffer10Modes) & modeBit))
+    {
+        return SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+    }
+    if (device->drive_info.passThroughHacks.scsiHacks.noReportSupportedOperations ||
+        device->drive_info.scsiVersion < SCSI_VERSION_SPC_3)
+    {
+        if (scsiModes != M_NULLPTR && scsiModes->reportAllValid && opcode == WRITE_BUFFER_CMD &&
+            !(scsiModes->writeBuffer10Modes & BIT31))
+        {
+            return SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+        }
+        return SCSI_CMD_SUPPORT_UNKNOWN;
+    }
+    scsiOperationCodeInfoRequest request;
+    M_INITIALIZE_STRUCTURE(&request, sizeof(request));
+    request.operationCode = opcode;
+    request.serviceActionValid = true;
+    request.serviceAction = C_CAST(uint16_t, mode);
+    eSCSICmdSupport support = is_SCSI_Operation_Code_Supported(device, &request);
+    if (!request.requestRetriedWithoutSA &&
+        (support == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD ||
+         support == SCSI_CMD_SUPPORT_SUPPORTED_VENDOR_SPECIFIC))
+    {
+        return support;
+    }
+
+    fwdlSupportedModes reported;
+    M_INITIALIZE_STRUCTURE(&reported, sizeof(reported));
+    uint32_t modes10 = 0;
+    uint32_t modes16 = 0;
+    eReturnValues reportRet;
+    if (scsiModes != M_NULLPTR && scsiModes->reportAllValid)
+    {
+        modes10 = scsiModes->writeBuffer10Modes;
+        modes16 = scsiModes->writeBuffer16Modes;
+        reportRet = SUCCESS;
+    }
+    else
+    {
+        reportRet = get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(device, &reported, &modes10, &modes16);
+    }
+    if (reportRet == MEMORY_FAILURE)
+    {
+        print_tDevice_Verbose_String(device, VERBOSITY_QUIET,
+                                     "Error: unable to allocate SCSI operation-code report.\n");
+    }
+    if (reportRet == SUCCESS && (C_CAST(uint32_t, mode) < 32) &&
+        ((opcode == WRITE_BUFFER_16_CMD ? modes16 : modes10) & (UINT32_C(1) << mode)))
+    {
+        return SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD;
+    }
+    if (reportRet == SUCCESS && opcode == WRITE_BUFFER_CMD && !(modes10 & BIT31))
+    {
+        return SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+    }
+    if (request.requestRetriedWithoutSA || support != SCSI_CMD_SUPPORT_NOT_SUPPORTED)
+    {
+        support = SCSI_CMD_SUPPORT_UNKNOWN;
+    }
+    return support;
+}
+
+static bool fwdl_SCSI_Write_Buffer_16_Mode_Supported(const tDevice* M_NONNULL device, eWriteBufferMode mode,
+                                                      const fwdlSCSICommandModes* M_NULLABLE scsiModes)
+{
+    const eSCSICmdSupport support = fwdl_SCSI_Write_Buffer_Mode_Support(device, WRITE_BUFFER_16_CMD, mode, scsiModes);
+    return support == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD ||
+           support == SCSI_CMD_SUPPORT_SUPPORTED_VENDOR_SPECIFIC;
+}
+
+static eReturnValues fwdl_SCSI_Select_Write_Buffer(const tDevice* M_NONNULL device, eWriteBufferMode mode,
+                                                    bool requires16, bool* M_NONNULL use16,
+                                                    const fwdlSCSICommandModes* M_NULLABLE scsiModes)
+{
+    *use16 = requires16 ||
+             fwdl_SCSI_Write_Buffer_Mode_Support(device, WRITE_BUFFER_CMD, mode, scsiModes) ==
+                 SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+    if (*use16 && !fwdl_SCSI_Write_Buffer_16_Mode_Supported(device, mode, scsiModes))
+    {
+        print_tDevice_Verbose_String(device, VERBOSITY_QUIET,
+                                     "Error: WRITE BUFFER(16) support for this mode was not reported.\n");
+        return TRANSFER_SIZE_UNAVAILABLE;
+    }
+    return SUCCESS;
+}
+
+static bool fwdl_SCSI_Can_Use_Windows_Firmware_API(const tDevice* M_NONNULL device, eDownloadMode mode,
+                                                    uint32_t imageLength, uint32_t segmentSize)
+{
+#if defined(_WIN32) && defined(WINVER) && WINVER >= SEA_WIN32_WINNT_WIN10
+    const uint32_t alignment = device->os_info.fwdlIOsupport.payloadAlignment;
+    if (device->os_info.fwdlIOsupport.fwdlIOSupported && mode == DL_FW_DEFERRED && alignment != 0 &&
+        segmentSize != 0 && imageLength % alignment == 0 && segmentSize % alignment == 0)
+    {
+        const uint32_t remainder = imageLength % segmentSize;
+        const uint32_t maxTransfer = device->os_info.fwdlIOsupport.maxXferSize;
+        return segmentSize <= maxTransfer &&
+               (remainder == 0 || remainder < maxTransfer);
+    }
+#else
+    M_USE_UNUSED(device);
+    M_USE_UNUSED(mode);
+    M_USE_UNUSED(imageLength);
+    M_USE_UNUSED(segmentSize);
+#endif
+    return false;
+}
+
+static eReturnValues fwdl_Choose_Download_Mode(const tDevice* M_NONNULL device,
+                                                firmwareUpdateData* M_NONNULL options,
+                                                const fwdlSupportedModes* M_NONNULL support,
+                                                bool* M_NONNULL automaticModeDetection)
+{
+    const bool offsetZeroOnly = get_Device_DriveType(device) == SCSI_DRIVE &&
+                                support->driveOffsetBoundaryInBytes == 0;
+    *automaticModeDetection = options->dlMode == FWDL_UPDATE_MODE_AUTOMATIC;
+    if (*automaticModeDetection)
+    {
+        options->dlMode = support->recommendedDownloadMode;
+        if (get_Hack_SCSI_WriteBuffer_No_Deferred_Download(device) && !offsetZeroOnly)
+        {
+            options->dlMode = FWDL_UPDATE_MODE_SEGMENTED;
+        }
+        if (offsetZeroOnly && !support->fullBuffer)
+        {
+            if (device->deviceVerbosity > VERBOSITY_QUIET)
+            {
+                print_str("Error: only offset zero is supported, and full-buffer download was not reported.\n");
+            }
+            return NOT_SUPPORTED;
+        }
+    }
+    else if (offsetZeroOnly &&
+             (options->dlMode == FWDL_UPDATE_MODE_SEGMENTED ||
+              options->dlMode == FWDL_UPDATE_MODE_DEFERRED ||
+              options->dlMode == FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE ||
+              options->dlMode == FWDL_UPDATE_MODE_DEFERRED_SELECT_ACTIVATE))
+    {
+        if (device->deviceVerbosity > VERBOSITY_QUIET)
+        {
+            print_str("Error: offset download modes are disabled because the device supports only offset zero.\n");
+        }
+        return NOT_SUPPORTED;
+    }
+    return SUCCESS;
+}
+
+static eWriteBufferMode fwdl_SCSI_Download_Mode(eDownloadMode mode)
+{
+    switch (mode)
+    {
+    case DL_FW_DEFERRED: return SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_DEFER;
+    case DL_FW_DEFERRED_SELECT_ACTIVATE: return SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER;
+    default: return SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE;
+    }
+}
+
 static eReturnValues fwdl_Download_Data_Segment(const tDevice* M_NONNULL device,
                                                 eDownloadMode mode,
                                                 uint32_t offset,
@@ -335,6 +514,7 @@ static eReturnValues fwdl_Download_Data_Segment(const tDevice* M_NONNULL device,
                                                 uint8_t slot,
                                                 bool selectActivationEvents,
                                                 uint8_t activationEvents,
+                                                bool useWriteBuffer16,
                                                 bool firstSegment,
                                                 bool lastSegment,
                                                 uint32_t timeout,
@@ -342,6 +522,13 @@ static eReturnValues fwdl_Download_Data_Segment(const tDevice* M_NONNULL device,
                                                 uint8_t nvmeCommitAction,
                                                 bool nvmeDisableReset)
 {
+    if (useWriteBuffer16)
+    {
+        return scsi_Write_Buffer_16(device, fwdl_SCSI_Download_Mode(mode),
+                                    selectActivationEvents && mode == DL_FW_DEFERRED_SELECT_ACTIVATE
+                                        ? activationEvents : UINT8_C(0),
+                                    slot, offset, length, data, firstSegment, lastSegment, timeout);
+    }
     if (selectActivationEvents && mode == DL_FW_DEFERRED_SELECT_ACTIVATE)
     {
         return scsi_Write_Buffer(device, SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER,
@@ -355,9 +542,10 @@ static bool fwdl_Retry_As_Segmented(const tDevice* M_NONNULL device,
                                     firmwareUpdateData* M_NONNULL options,
                                     eDownloadMode* M_NONNULL mode,
                                     bool automaticModeDetection,
+                                    bool segmentedModeAvailable,
                                     uint32_t offset)
 {
-    if (!automaticModeDetection || offset != 0 ||
+    if (!automaticModeDetection || !segmentedModeAvailable || offset != 0 ||
         (*mode != DL_FW_DEFERRED && *mode != DL_FW_DEFERRED_SELECT_ACTIVATE))
     {
         return false;
@@ -387,8 +575,52 @@ static bool fwdl_Retry_As_Segmented(const tDevice* M_NONNULL device,
     return true;
 }
 
+//! \brief The ATA maximum transfer size for firmware updates
 #define ATA_DOWNLOAD_LIMIT_IN_BYTES  UINT32_C(33553920)
+
+//! \brief The SCSI maximum transfer size for firmware updates using Write buffer 10
 #define SCSI_DOWNLOAD_LIMIT_IN_BYTES UINT32_C(0xFFFFFF)
+
+// Normal segmented updates use small transfers, so use the ATA limit as the practical image limit
+// for both protocols unless a SCSI device reports a different maximum.
+#define SCSI_DEFAULT_IMAGE_LIMIT_IN_BYTES ATA_DOWNLOAD_LIMIT_IN_BYTES
+
+M_PARAM_RO(1)
+M_PARAM_RW(3)
+static eReturnValues get_SCSI_FWDL_Microcode_Status(const tDevice* M_NONNULL device,
+                                                    uint8_t bufferID,
+                                                    ptrFwdlSupportedModes M_NONNULL supportedModes)
+{
+    supportedModes->microcodeStatusValid = false;
+    if (!supportedModes->additionalMicrocodeStatus)
+    {
+        return NOT_SUPPORTED;
+    }
+    const uint32_t statusLength = UINT32_C(16);
+    uint8_t* status = M_REINTERPRET_CAST(
+        uint8_t*, safe_calloc_aligned(statusLength, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
+    if (status == M_NULLPTR)
+    {
+        return MEMORY_FAILURE;
+    }
+
+    const eReturnValues result =
+        scsi_Read_Buffer(device, SCSI_RB_READ_MICROCODE_STATUS, bufferID, 0, statusLength, status);
+    if (result == SUCCESS)
+    {
+        supportedModes->microcodeStatusBufferID = bufferID;
+        supportedModes->activatedMicrocodeStatus = C_CAST(SCSIActivatedMicrocodeStatus, status[0]);
+        supportedModes->redundantMicrocodeStatus = C_CAST(SCSIRedundantMicrocodeStatus, status[1]);
+        supportedModes->downloadMicrocodeStatus = C_CAST(SCSIDownloadMicrocodeStatus, status[2]);
+        supportedModes->downloadMicrocodeMaximumSize =
+            M_BytesTo4ByteValue(status[4], status[5], status[6], status[7]);
+        supportedModes->downloadMicrocodeExpectedBufferOffset =
+            M_BytesTo4ByteValue(status[12], status[13], status[14], status[15]);
+        supportedModes->microcodeStatusValid = true;
+    }
+    safe_free_aligned(&status);
+    return result;
+}
 
 M_PARAM_RO(1)
 M_PARAM_RW(2)
@@ -473,18 +705,17 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
         M_INITIALIZE_STRUCTURE(&fwdlSupport, sizeof(fwdlSupportedModes));
         fwdlSupport.version = FWDL_MODES_SUPPORTED_VERSION;
         fwdlSupport.size    = sizeof(fwdlSupportedModes);
-        get_Supported_FWDL_Modes_V2(device, &fwdlSupport);
-
-        if (options->dlMode == FWDL_UPDATE_MODE_AUTOMATIC)
+        fwdlSCSICommandModes scsiModes;
+        M_INITIALIZE_STRUCTURE(&scsiModes, sizeof(scsiModes));
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, &fwdlSupport, &scsiModes);
+        if (ret == MEMORY_FAILURE || (ret != SUCCESS && options->dlMode == FWDL_UPDATE_MODE_AUTOMATIC))
         {
-            automaticModeDetection = true;
-            options->dlMode        = fwdlSupport.recommendedDownloadMode;
-            // special case. Some SAS controllers (PMC 8070) filter the SCSI write buffer command mode and will not
-            // allow deferred download So change this to segmented for this case.
-            if (get_Hack_SCSI_WriteBuffer_No_Deferred_Download(device))
-            {
-                options->dlMode = FWDL_UPDATE_MODE_SEGMENTED;
-            }
+            return ret;
+        }
+        ret = fwdl_Choose_Download_Mode(device, options, &fwdlSupport, &automaticModeDetection);
+        if (ret != SUCCESS)
+        {
+            return ret;
         }
 
         // send test unit ready to determine if spinup command is required. If it is, send the SCSI start-stop unit
@@ -519,14 +750,39 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 // sending it to the drive. Not applicable for switching slots
                 return NOT_SUPPORTED;
             }
+            bool useWriteBuffer16Activation = false;
+            if (get_Device_DriveType(device) == SCSI_DRIVE)
+            {
+                bool useWindowsAPI = false;
+#if defined(_WIN32) && defined(WINVER) && WINVER >= SEA_WIN32_WINNT_WIN10
+                useWindowsAPI = device->os_info.fwdlIOsupport.fwdlIOSupported;
+#endif
+                if (!useWindowsAPI)
+                {
+                    ret = fwdl_SCSI_Select_Write_Buffer(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE,
+                                                         false, &useWriteBuffer16Activation, &scsiModes);
+                }
+                if (ret != SUCCESS)
+                {
+                    return ret;
+                }
+            }
             os_Lock_Device(device);
-            ret                     = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
-                                                                options->firmwareSlot, options->existingFirmwareImage, false, false, 60,
-                                                                nvmeForceCA, nvmeForceCommitAction,
-                                                                nvmeforceDisableReset); // giving 60 seconds to activate the firmware
+            if (useWriteBuffer16Activation)
+            {
+                ret = scsi_Write_Buffer_16(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE, 0,
+                                          options->firmwareSlot, 0, 0, M_NULLPTR, false, false, 60);
+            }
+            else
+            {
+                ret = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
+                                                options->firmwareSlot, options->existingFirmwareImage, false, false, 60,
+                                                nvmeForceCA, nvmeForceCommitAction, nvmeforceDisableReset);
+            }
             options->activateFWTime = options->avgSegmentDlTime = get_tDevice_Last_Command_Completion_Time_NS(device);
 #if defined(_WIN32) && WINVER >= SEA_WIN32_WINNT_WIN10
-            if (get_Device_DriveType(device) != NVME_DRIVE && ret == OS_PASSTHROUGH_FAILURE &&
+            if (!useWriteBuffer16Activation && get_Device_DriveType(device) != NVME_DRIVE &&
+                ret == OS_PASSTHROUGH_FAILURE &&
                 device->os_info.fwdlIOsupport.fwdlIOSupported &&
                 get_Device_OS_Info_Last_Error(device) == ERROR_INVALID_FUNCTION)
             {
@@ -537,9 +793,26 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 // for the changes to the bus and drive information so that it is less likely to BSOD like we used to
                 // see in older versions of Windows.
                 M_CONST_CAST(tDevice*, device)->os_info.fwdlIOsupport.fwdlIOSupported = false;
-                ret = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
-                                                options->firmwareSlot, options->existingFirmwareImage, false, false, 60,
-                                                nvmeForceCA, nvmeForceCommitAction, nvmeforceDisableReset);
+                if (get_Device_DriveType(device) == SCSI_DRIVE)
+                {
+                    ret = fwdl_SCSI_Select_Write_Buffer(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE,
+                                                         false, &useWriteBuffer16Activation, &scsiModes);
+                }
+                else
+                {
+                    ret = SUCCESS;
+                }
+                if (ret == SUCCESS && useWriteBuffer16Activation)
+                {
+                    ret = scsi_Write_Buffer_16(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE, 0,
+                                              options->firmwareSlot, 0, 0, M_NULLPTR, false, false, 60);
+                }
+                else if (ret == SUCCESS)
+                {
+                    ret = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
+                                                    options->firmwareSlot, options->existingFirmwareImage, false, false,
+                                                    60, nvmeForceCA, nvmeForceCommitAction, nvmeforceDisableReset);
+                }
                 options->activateFWTime = options->avgSegmentDlTime =
                     get_tDevice_Last_Command_Completion_Time_NS(device);
                 M_CONST_CAST(tDevice*, device)->os_info.fwdlIOsupport.fwdlIOSupported = true;
@@ -566,16 +839,47 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             }
             return BAD_PARAMETER;
         }
-        if ((get_Device_DriveType(device) == ATA_DRIVE &&
-             options->firmwareMemoryLength > ATA_DOWNLOAD_LIMIT_IN_BYTES) ||
-            (get_Device_DriveType(device) == SCSI_DRIVE &&
-             options->firmwareMemoryLength > SCSI_DOWNLOAD_LIMIT_IN_BYTES))
+        if (get_Device_DriveType(device) == ATA_DRIVE &&
+            options->firmwareMemoryLength > ATA_DOWNLOAD_LIMIT_IN_BYTES)
         {
             if (device->deviceVerbosity > VERBOSITY_QUIET)
             {
                 print_str("Error: firmware image exceeds the command's supported size.\n");
             }
             return TRANSFER_SIZE_UNAVAILABLE;
+        }
+        if (get_Device_DriveType(device) == SCSI_DRIVE)
+        {
+            if (fwdlSupport.additionalMicrocodeStatus && options->bufferID != 0)
+            {
+                const eReturnValues statusRet =
+                    get_SCSI_FWDL_Microcode_Status(device, options->bufferID, &fwdlSupport);
+                if (statusRet == MEMORY_FAILURE)
+                {
+                    return statusRet;
+                }
+                if (statusRet != SUCCESS && device->deviceVerbosity > VERBOSITY_QUIET)
+                {
+                    printf("Warning: SCSI microcode status unavailable (status %d).\n", C_CAST(int, statusRet));
+                }
+            }
+            const uint32_t imageLimit =
+                fwdlSupport.microcodeStatusValid && fwdlSupport.downloadMicrocodeMaximumSize != 0
+                    ? fwdlSupport.downloadMicrocodeMaximumSize
+                    : SCSI_DEFAULT_IMAGE_LIMIT_IN_BYTES;
+            if ((!fwdlSupport.microcodeStatusValid || fwdlSupport.downloadMicrocodeMaximumSize == 0) &&
+                device->deviceVerbosity > VERBOSITY_QUIET)
+            {
+                print_str("Warning: SCSI firmware maximum size unavailable; using the conservative image limit.\n");
+            }
+            if (options->firmwareMemoryLength > imageLimit)
+            {
+                if (device->deviceVerbosity > VERBOSITY_QUIET)
+                {
+                    print_str("Error: firmware image exceeds the SCSI image size limit.\n");
+                }
+                return TRANSFER_SIZE_UNAVAILABLE;
+            }
         }
         if (options->dlMode == FWDL_UPDATE_MODE_FULL || options->dlMode == FWDL_UPDATE_MODE_TEMP)
         {
@@ -585,11 +889,32 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             {
                 mode = DL_FW_TEMP;
             }
+            bool useWriteBuffer16 = false;
+            const eWriteBufferMode scsiMode = mode == DL_FW_TEMP ? SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE
+                                                                 : SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE;
+            if (get_Device_DriveType(device) == SCSI_DRIVE)
+            {
+                ret = fwdl_SCSI_Select_Write_Buffer(device, scsiMode,
+                                                     options->firmwareMemoryLength > SCSI_DOWNLOAD_LIMIT_IN_BYTES,
+                                                     &useWriteBuffer16, &scsiModes);
+                if (ret != SUCCESS)
+                {
+                    return ret;
+                }
+            }
             os_Lock_Device(device);
             // single command to do the whole download
-            ret = firmware_Download_Command(device, mode, 0, options->firmwareMemoryLength, options->firmwareFileMem,
-                                            options->bufferID, false, true, true, 60, nvmeForceCA,
-                                            nvmeForceCommitAction, nvmeforceDisableReset);
+            if (useWriteBuffer16)
+            {
+                ret = scsi_Write_Buffer_16(device, scsiMode, 0, options->bufferID, 0,
+                                          options->firmwareMemoryLength, options->firmwareFileMem, true, true, 60);
+            }
+            else
+            {
+                ret = firmware_Download_Command(device, mode, 0, options->firmwareMemoryLength, options->firmwareFileMem,
+                                                options->bufferID, false, true, true, 60, nvmeForceCA,
+                                                nvmeForceCommitAction, nvmeforceDisableReset);
+            }
             options->activateFWTime = options->avgSegmentDlTime = get_tDevice_Last_Command_Completion_Time_NS(device);
             os_Unlock_Device(device);
         }
@@ -601,6 +926,9 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             uint32_t      downloadRemainder    = UINT32_C(0);
             uint32_t      downloadOffset       = UINT32_C(0);
             uint32_t      currentDownloadBlock = UINT32_C(0);
+            bool          useWriteBuffer16     = false;
+            bool          useWriteBuffer16Activation = false;
+            bool          segmentedModeAvailable = true;
 
             if (get_Device_DriveType(device) == NVME_DRIVE && options->dlMode == FWDL_UPDATE_MODE_SEGMENTED)
             {
@@ -717,13 +1045,41 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             }
             else if (get_Device_DriveType(device) == SCSI_DRIVE)
             {
-                if (segBytes > SCSI_DOWNLOAD_LIMIT_IN_BYTES)
+                // The last starting offset is the largest; the final segment may end beyond it.
+                const uint32_t lastOffset =
+                    ((options->firmwareMemoryLength - UINT32_C(1)) / segBytes) * segBytes;
+                const bool requires16 = lastOffset > SCSI_DOWNLOAD_LIMIT_IN_BYTES ||
+                                        M_Min(segBytes, options->firmwareMemoryLength) > SCSI_DOWNLOAD_LIMIT_IN_BYTES;
+                const bool useWindowsAPI = !requires16 && fwdl_SCSI_Can_Use_Windows_Firmware_API(
+                    device, downloadMode, options->firmwareMemoryLength, segBytes);
+                // TODO: A Windows API fallback retries WRITE BUFFER(10) without reselecting WRITE BUFFER(16).
+                if (!useWindowsAPI)
                 {
-                    if (device->deviceVerbosity > VERBOSITY_QUIET)
+                    ret = fwdl_SCSI_Select_Write_Buffer(device, fwdl_SCSI_Download_Mode(downloadMode),
+                                                         requires16, &useWriteBuffer16, &scsiModes);
+                }
+                if (ret != SUCCESS)
+                {
+                    return ret;
+                }
+                if (automaticModeDetection && downloadMode != DL_FW_SEGMENTED)
+                {
+                    const eSCSICmdSupport segmentedSupport = fwdl_SCSI_Write_Buffer_Mode_Support(
+                        device, useWriteBuffer16 ? WRITE_BUFFER_16_CMD : WRITE_BUFFER_CMD,
+                        SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE, &scsiModes);
+                    segmentedModeAvailable = useWriteBuffer16
+                        ? (segmentedSupport == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD ||
+                           segmentedSupport == SCSI_CMD_SUPPORT_SUPPORTED_VENDOR_SPECIFIC)
+                        : segmentedSupport != SCSI_CMD_SUPPORT_NOT_SUPPORTED;
+                }
+                if (options->dlMode == FWDL_UPDATE_MODE_DEFERRED_PLUS_ACTIVATE && !useWindowsAPI)
+                {
+                    ret = fwdl_SCSI_Select_Write_Buffer(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE,
+                                                         false, &useWriteBuffer16Activation, &scsiModes);
+                    if (ret != SUCCESS)
                     {
-                        print_str("Error: SCSI firmware maximum transfer size must be less than 16MiB (16,777,215B is the maximum).\n");
+                        return ret;
                     }
-                    return TRANSFER_SIZE_UNAVAILABLE;
                 }
             }
             else if (get_Device_DriveType(device) == NVME_DRIVE && segBytes % UINT32_C(4) != 0)
@@ -743,6 +1099,11 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
 #    if WINVER >= SEA_WIN32_WINNT_WIN10
             // saving this for later since we may need to turn it off...
             bool deviceSupportsWinAPI = device->os_info.fwdlIOsupport.fwdlIOSupported;
+            if (useWriteBuffer16)
+            {
+                // WRITE BUFFER(16) is sent through passthrough, so keep activation on the same path.
+                M_CONST_CAST(tDevice*, device)->os_info.fwdlIOsupport.fwdlIOSupported = false;
+            }
             if (get_Device_DriveType(device) != NVME_DRIVE && deviceSupportsWinAPI && downloadMode == DL_FW_DEFERRED)
             {
                 // check if alignment requirements will be met
@@ -766,6 +1127,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             }
 #    endif // WINVER >= WIN10
 #endif     //_WIN32 && WINVER
+            ret = SUCCESS;
             os_Lock_Device(device);
             // start the download
             currentDownloadBlock = 0;
@@ -781,7 +1143,8 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 }
                 ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadSize,
                                                  &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                 selectActivationEvents, activationEvents, firstSegment, lastSegment,
+                                                 selectActivationEvents, activationEvents, useWriteBuffer16,
+                                                 firstSegment, lastSegment,
                                                  fwdlTimeout, nvmeForceCA, nvmeForceCommitAction, nvmeforceDisableReset);
                 options->avgSegmentDlTime += get_tDevice_Last_Command_Completion_Time_NS(device);
 
@@ -796,7 +1159,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 if (ret != SUCCESS)
                 {
                     if (fwdl_Retry_As_Segmented(device, options, &downloadMode, automaticModeDetection,
-                                                downloadOffset))
+                                                segmentedModeAvailable, downloadOffset))
                     {
                         continue;
                     }
@@ -850,7 +1213,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                         attemptedFinalSegment = true;
                         ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadRemainder,
                                                          &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                         selectActivationEvents, activationEvents,
+                                                         selectActivationEvents, activationEvents, useWriteBuffer16,
                                                          currentDownloadBlock == 0, true, 60, nvmeForceCA,
                                                          nvmeForceCommitAction, nvmeforceDisableReset);
                     }
@@ -872,7 +1235,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                     attemptedFinalSegment = true;
                     ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadRemainder,
                                                      &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                     selectActivationEvents, activationEvents,
+                                                     selectActivationEvents, activationEvents, useWriteBuffer16,
                                                      currentDownloadBlock == 0, true, 60, nvmeForceCA,
                                                      nvmeForceCommitAction, nvmeforceDisableReset);
                 }
@@ -881,7 +1244,7 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 attemptedFinalSegment = true;
                 ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadRemainder,
                                                  &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                 selectActivationEvents, activationEvents,
+                                                 selectActivationEvents, activationEvents, useWriteBuffer16,
                                                  currentDownloadBlock == 0, true, 60, nvmeForceCA,
                                                  nvmeForceCommitAction, nvmeforceDisableReset);
 #    endif
@@ -890,17 +1253,19 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 attemptedFinalSegment = true;
                 ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadRemainder,
                                                  &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                 selectActivationEvents, activationEvents,
+                                                 selectActivationEvents, activationEvents, useWriteBuffer16,
                                                  currentDownloadBlock == 0, true, 60, nvmeForceCA,
                                                  nvmeForceCommitAction, nvmeforceDisableReset);
 #endif
                 if (attemptedFinalSegment && ret != SUCCESS &&
-                    fwdl_Retry_As_Segmented(device, options, &downloadMode, automaticModeDetection, downloadOffset))
+                    fwdl_Retry_As_Segmented(device, options, &downloadMode, automaticModeDetection,
+                                            segmentedModeAvailable, downloadOffset))
                 {
                     options->avgSegmentDlTime += get_tDevice_Last_Command_Completion_Time_NS(device);
                     ret = fwdl_Download_Data_Segment(device, downloadMode, downloadOffset, downloadRemainder,
                                                      &options->firmwareFileMem[downloadOffset], options->bufferID,
-                                                     selectActivationEvents, activationEvents, true, true, 60,
+                                                     selectActivationEvents, activationEvents, useWriteBuffer16,
+                                                     true, true, 60,
                                                      nvmeForceCA, nvmeForceCommitAction, nvmeforceDisableReset);
                 }
                 if (device->deviceVerbosity > VERBOSITY_QUIET)
@@ -934,9 +1299,17 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
                 delay_Milliseconds(100); // This is here because there seems to be a need for a delay. If activating too
                                          // quickly after the Firmware is downloaded, it seems to fail. This works - TJE
                 // send an activate command (not an existing slot, this is a new image activation)
-                ret = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
-                                                options->firmwareSlot, false, false, false, 60, nvmeForceCA,
-                                                nvmeForceCommitAction, nvmeforceDisableReset);
+                if (useWriteBuffer16Activation)
+                {
+                    ret = scsi_Write_Buffer_16(device, SCSI_WB_ACTIVATE_DEFERRED_MICROCODE, 0,
+                                              options->firmwareSlot, 0, 0, M_NULLPTR, false, false, 60);
+                }
+                else
+                {
+                    ret = firmware_Download_Command(device, DL_FW_ACTIVATE, 0, 0, options->firmwareFileMem,
+                                                    options->firmwareSlot, false, false, false, 60, nvmeForceCA,
+                                                    nvmeForceCommitAction, nvmeforceDisableReset);
+                }
                 options->activateFWTime = options->avgSegmentDlTime =
                     get_tDevice_Last_Command_Completion_Time_NS(device);
                 ret = check_For_Power_Cycle_Required(ret, device);
@@ -1055,6 +1428,45 @@ typedef struct s_supportedDLModesV1
 
 #define SUPPORTED_FWDL_MODES_VERSION_V2 2
 
+#define FWDL_MODES_SUPPORTED_VERSION_V3 3
+
+// Frozen version 3 layout, before the SCSI microcode-status fields were added.
+typedef struct s_fwdlSupportedModesV3
+{
+    size_t size;
+    uint32_t version;
+    bool downloadMicrocodeSupported;
+    bool fullBuffer;
+    bool temporaryFullBuffer;
+    bool segmented;
+    bool temporarySegmented;
+    bool deferred;
+    bool deferredSelectActivation;
+    bool activateDeferred;
+    bool seagateDeferredPowerCycleActivate;
+    bool firmwareDownloadDMACommandSupported;
+    bool scsiInfoPossiblyIncomplete;
+    bool deferredPowerCycleActivationSupported;
+    bool deferredHardResetActivationSupported;
+    bool deferredVendorSpecificActivationSupported;
+    bool writeBuffer16Supported;
+    uint8_t reservedByte;
+    uint32_t minSegmentSizeBytes;
+    uint32_t maxSegmentSizeBytes;
+    uint32_t recommendedTransferSizeBytes;
+    uint32_t driveOffsetBoundaryInBytes;
+    eFirmwareUpdateMode recommendedDownloadMode;
+    SCSIMicrocodeActivation codeActivation;
+    eMLU multipleLogicalUnitsAffected;
+    firmwareSlotInfo firmwareSlotInfo;
+    uint8_t padBytes[3];
+} fwdlSupportedModesV3;
+
+M_STATIC_ASSERT(offsetof(fwdlSupportedModesV3, padBytes) == offsetof(fwdlSupportedModes, padBytes),
+                fwdl_supported_modes_v3_prefix_must_match);
+M_STATIC_ASSERT(offsetof(fwdlSupportedModes, additionalMicrocodeStatus) <= sizeof(fwdlSupportedModesV3),
+                fwdl_supported_modes_v3_prefix_must_fit);
+
 // The version 2 layout itself now lives in firmware_download.h as supportedDLModes, where it
 // is frozen for the legacy by-value segment size selectors. Version 1 and 2 must remain
 // byte-identical in memory (only their version stamp and the mode enum type name differ), so
@@ -1062,10 +1474,8 @@ typedef struct s_supportedDLModesV1
 M_STATIC_ASSERT(sizeof(supportedDLModesV1) == sizeof(supportedDLModes),
                s_supportedDLModesV1_and_supportedDLModes_must_remain_the_same_size);
 
-// There is intentionally no internal mirror of the removed branch-only version 3 layout:
-// it was superseded by the current \a fwdlSupportedModes layout in firmware_download.h
-// before being released, so no deployed structure can carry it and no code path must
-// recognize it beyond the current/frozen layouts handled below.
+// The frozen version 3 above is the previous fwdlSupportedModes layout, not the
+// removed branch-only supportedDLModes version 3 layout.
 
 // Translation helpers between the frozen legacy layouts and the current fwdlSupportedModes
 // layout. The legacy by-value selectors, the legacy in-place fills, and older callers all go
@@ -1101,6 +1511,17 @@ static bool fwdl_Import_To_Current(const tDevice* M_NONNULL         device,
                                     const void* M_NONNULL         legacy,
                                     size_t                      legacySize)
 {
+    if (legacySize >= sizeof(fwdlSupportedModesV3) &&
+        C_CAST(const fwdlSupportedModesV3*, legacy)->version == FWDL_MODES_SUPPORTED_VERSION_V3)
+    {
+        M_INITIALIZE_STRUCTURE(out, sizeof(*out));
+        M_IGNORE_SAFE_ERRNO_CALL(
+            safe_memcpy(out, sizeof(*out), legacy, offsetof(fwdlSupportedModes, additionalMicrocodeStatus)),
+            "Version 3 prefix is validated and matches the current layout");
+        out->size = sizeof(*out);
+        out->version = FWDL_MODES_SUPPORTED_VERSION;
+        return true;
+    }
     const supportedDLModes* legacyModes = C_CAST(const supportedDLModes*, legacy);
     // The legacy ABI is frozen at the shared V1/V2 size and versions. Larger layouts or
     // newer versions must use the current API instead of relying on forward compatibility.
@@ -1201,7 +1622,9 @@ static void fwdl_Export_To_Legacy_V2(const tDevice* M_NONNULL         device,
         out->maxSegmentSize = in->maxSegmentSizeBytes;
     }
     out->recommendedSegmentSize =
-        in->recommendedTransferSizeBytes == 0 || in->recommendedTransferSizeBytes >= 0xFFFE0000
+        in->recommendedTransferSizeBytes == 0 ||
+                in->recommendedTransferSizeBytes % UINT32_C(512) != 0 ||
+                in->recommendedTransferSizeBytes / UINT32_C(512) >= UINT16_MAX
             ? UINT16_MAX
             : C_CAST(uint16_t, in->recommendedTransferSizeBytes / UINT32_C(512));
     out->driveOffsetBoundaryInBytes = in->driveOffsetBoundaryInBytes;
@@ -1622,7 +2045,9 @@ static eReturnValues get_SCSI_Ext_Inq_Supported_FWDL_Modes(const tDevice* M_NONN
 M_PARAM_RO(1)
 M_PARAM_WO(2)
 static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
-                                                                       ptrFwdlSupportedModes M_NONNULL supportedModes)
+                                                                       ptrFwdlSupportedModes M_NONNULL supportedModes,
+                                                                       uint32_t* M_NULLABLE writeBuffer10Modes,
+                                                                       uint32_t* M_NULLABLE writeBuffer16Modes)
 {
     eReturnValues ret = SUCCESS;
     // else try requesting all supported OPs and parse that information??? It could be report all is
@@ -1638,9 +2063,10 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
             // get the full length, then reallocate and reread
             reportAllOPsLength =
                 M_BytesTo4ByteValue(reportAllOPs[0], reportAllOPs[1], reportAllOPs[2], reportAllOPs[3]);
-            if (reportAllOPsLength > SCSI_REPORT_ALL_OPS_MAX_LENGTH) // Check if reporting something invalid/wrong
+            if (reportAllOPsLength == 0 || reportAllOPsLength >= SCSI_REPORT_ALL_OPS_MAX_LENGTH)
             {
-                ret = MEMORY_FAILURE;
+                ret = FAILURE;
+                supportedModes->scsiInfoPossiblyIncomplete = true;
                 safe_free_aligned(&reportAllOPs);
                 return ret;
             }
@@ -1650,16 +2076,47 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                                                                             get_Device_IO_Minimum_Alignment(device)));
             if (reportAllOPs != M_NULLPTR)
             {
-                if (SUCCESS == scsi_Report_Supported_Operation_Codes(device, false, REPORT_ALL, 0, 0,
-                                                                     reportAllOPsLength, reportAllOPs))
+                ret = scsi_Report_Supported_Operation_Codes(device, false, REPORT_ALL, 0, 0,
+                                                            reportAllOPsLength, reportAllOPs);
+                if (SUCCESS == ret)
                 {
                     // loop through the data and check for the commands and service actions we
                     // are interested in.
                     uint32_t supportedCmdsIter   = UINT32_C(4);
                     uint16_t cmdDescriptorLength = UINT16_C(8);
-                    uint32_t supportedCmdsLength =
-                        M_BytesTo4ByteValue(reportAllOPs[0], reportAllOPs[1], reportAllOPs[2], reportAllOPs[3]) + 4;
-                    for (; supportedCmdsIter < supportedCmdsLength; supportedCmdsIter += cmdDescriptorLength)
+                    const uint32_t reportedLength =
+                        M_BytesTo4ByteValue(reportAllOPs[0], reportAllOPs[1], reportAllOPs[2], reportAllOPs[3]);
+                    if (reportedLength == 0 ||
+                        reportedLength > reportAllOPsLength - REPORT_ALL_OPERATIONS_CODES_HEADER_LENGTH)
+                    {
+                        ret = FAILURE;
+                    }
+                    const uint32_t supportedCmdsLength = ret == SUCCESS
+                        ? reportedLength + REPORT_ALL_OPERATIONS_CODES_HEADER_LENGTH
+                        : REPORT_ALL_OPERATIONS_CODES_HEADER_LENGTH;
+                    for (uint32_t pos = REPORT_ALL_OPERATIONS_CODES_HEADER_LENGTH;
+                         ret == SUCCESS && pos < supportedCmdsLength;)
+                    {
+                        const uint32_t remaining = supportedCmdsLength - pos;
+                        if (remaining < UINT32_C(8))
+                        {
+                            ret = FAILURE;
+                            break;
+                        }
+                        const uint32_t descriptorLength = (reportAllOPs[pos + 5] & BIT1) ? 20 : 8;
+                        if (remaining < descriptorLength)
+                        {
+                            ret = FAILURE;
+                            break;
+                        }
+                        pos += descriptorLength;
+                    }
+                    if (ret != SUCCESS)
+                    {
+                        supportedModes->scsiInfoPossiblyIncomplete = true;
+                    }
+                    for (; ret == SUCCESS && supportedCmdsIter < supportedCmdsLength;
+                         supportedCmdsIter += cmdDescriptorLength)
                     {
                         uint8_t  operationCode      = reportAllOPs[supportedCmdsIter];
                         uint16_t serviceAction      = M_BytesTo2ByteValue(reportAllOPs[supportedCmdsIter + 2],
@@ -1667,11 +2124,44 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                         bool     serviceActionValid = M_ToBool(reportAllOPs[supportedCmdsIter + 5] & BIT0);
                         eMLU     mlu = C_CAST(eMLU, get_bit_range_uint8(reportAllOPs[supportedCmdsIter + 5], 5, 4));
                         cmdDescriptorLength = (reportAllOPs[supportedCmdsIter + 5] & BIT1) ? 20 : 8;
+                        if (operationCode == WRITE_BUFFER_CMD && writeBuffer10Modes != M_NULLPTR)
+                        {
+                            *writeBuffer10Modes |= BIT31;
+                        }
+                        if (serviceActionValid && serviceAction < 32)
+                        {
+                            if (operationCode == WRITE_BUFFER_CMD && writeBuffer10Modes != M_NULLPTR)
+                            {
+                                *writeBuffer10Modes |= UINT32_C(1) << serviceAction;
+                            }
+                            else if (operationCode == WRITE_BUFFER_16_CMD && writeBuffer16Modes != M_NULLPTR)
+                            {
+                                *writeBuffer16Modes |= UINT32_C(1) << serviceAction;
+                            }
+                        }
                         switch (operationCode)
                         {
+                        case READ_BUFFER_CMD:
+                            if (serviceActionValid && serviceAction == SCSI_RB_READ_MICROCODE_STATUS)
+                            {
+                                supportedModes->additionalMicrocodeStatus = true;
+                            }
+                            break;
                         case WRITE_BUFFER_CMD:
+                        case WRITE_BUFFER_16_CMD:
                             if (serviceActionValid)
                             {
+                                if (operationCode == WRITE_BUFFER_16_CMD &&
+                                    (serviceAction == SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE ||
+                                     serviceAction == SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE ||
+                                     serviceAction == SCSI_WB_DL_MICROCODE_OFFSETS_ACTIVATE ||
+                                     serviceAction == SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE ||
+                                     serviceAction == SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER ||
+                                     serviceAction == SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_DEFER ||
+                                     serviceAction == SCSI_WB_ACTIVATE_DEFERRED_MICROCODE))
+                                {
+                                    supportedModes->writeBuffer16Supported = true;
+                                }
                                 switch (serviceAction)
                                 {
                                 case SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE:
@@ -1718,7 +2208,7 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                                     break;
                                 }
                             }
-                            else
+                            else if (operationCode == WRITE_BUFFER_CMD)
                             {
                                 supportedModes->downloadMicrocodeSupported = true;
                                 supportedModes->scsiInfoPossiblyIncomplete = true;
@@ -1733,9 +2223,6 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                                 }
                             }
                             break;
-                        // TODO(WB16): when the transport layer lands the new Write Buffer 16 command support,
-                        // add "case <opcode>:" here to set supportedModes->writeBuffer16Supported. Do not hardcode a
-                        // raw opcode until it is defined next to WRITE_BUFFER_CMD in the transport headers.
                         default:
                             break;
                         }
@@ -1746,6 +2233,10 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
                     supportedModes->scsiInfoPossiblyIncomplete = true;
                 }
             }
+            else
+            {
+                ret = MEMORY_FAILURE;
+            }
         }
         else
         {
@@ -1754,6 +2245,7 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
             if (strncmp(device->drive_info.T10_vendor_ident, "NVMe", 4) == 0)
             {
                 supportedModes->deferred                   = true;
+                supportedModes->activateDeferred           = true;
                 supportedModes->downloadMicrocodeSupported = true;
                 supportedModes->fullBuffer                 = true;
                 supportedModes->scsiInfoPossiblyIncomplete =
@@ -1779,7 +2271,7 @@ static eReturnValues get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(const tDe
     }
     else
     {
-        ret = NOT_SUPPORTED;
+        ret = MEMORY_FAILURE;
     }
     return ret;
 }
@@ -1971,19 +2463,13 @@ static void get_SCSI_ReadBuffer_FWDL_Boundary(const tDevice* M_NONNULL       dev
     if (SUCCESS == scsi_Read_Buffer(device, 0x03, 0, 0, 4, offsetReq))
     {
         const uint8_t boundaryPower = offsetReq[0];
-        supportedModes->driveOffsetBoundaryInBytes = 1; // start with this
-        if (boundaryPower > 0 && boundaryPower != 0xFF)
+        if (boundaryPower >= 32)
         {
-            uint16_t counter = UINT16_C(0);
-            while (counter < boundaryPower)
-            {
-                supportedModes->driveOffsetBoundaryInBytes = supportedModes->driveOffsetBoundaryInBytes << 1;
-                ++counter;
-            }
+            supportedModes->driveOffsetBoundaryInBytes = 0;
         }
         else
         {
-            supportedModes->driveOffsetBoundaryInBytes = 1;
+            supportedModes->driveOffsetBoundaryInBytes = UINT32_C(1) << boundaryPower;
         }
     }
     else
@@ -2022,15 +2508,16 @@ static void get_Seagate_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL      
                     false; // turning this off because if we read this page we SHOULD know it's capabilities
                 supportedModes->fullBuffer = true;
                 // byte 63  bit7 = QNR
-                if (c3VPD[63] & BIT6)
+                if (supportedModes->driveOffsetBoundaryInBytes != 0 && (c3VPD[63] & BIT6))
                 {
                     supportedModes->segmented = true;
                 }
                 // DO NOT turn the flag to false. It should already be false. If it was set to true, then the
                 // drive has already reported it supports this mode some other way.
-                if (c3VPD[82] & BIT6)
+                if (supportedModes->driveOffsetBoundaryInBytes != 0 && (c3VPD[82] & BIT6))
                 {
                     supportedModes->deferred = true;
+                    supportedModes->activateDeferred          = true;
                 }
                 // DO NOT turn the flag to false. It should already be false. If it was set to true, then the
                 // drive has already reported it supports this mode some other way.
@@ -2063,9 +2550,15 @@ static bool scsi_microcode_pending_activation(const tDevice* M_NONNULL device)
 M_PARAM_RO(1)
 M_PARAM_WO(2)
 static eReturnValues get_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
-                                                   ptrFwdlSupportedModes M_NONNULL supportedModes)
+                                                   ptrFwdlSupportedModes M_NONNULL supportedModes,
+                                                   fwdlSCSICommandModes* M_NULLABLE scsiModes)
 {
     eReturnValues ret = SUCCESS;
+    uint32_t reportedWriteBuffer10Modes = 0;
+    uint32_t reportedWriteBuffer16Modes = 0;
+    bool reportAllAttempted = false;
+    bool reportAllValid = false;
+    bool reportAllInfoPossiblyIncomplete = false;
     supportedModes->minSegmentSizeBytes = UINT32_C(0);
     supportedModes->maxSegmentSizeBytes = UINT32_MAX;
     // before trying all the code below, look at the extended inquiry data page so see if the download modes are
@@ -2079,12 +2572,137 @@ static eReturnValues get_SCSI_Supported_FWDL_Modes(const tDevice* M_NONNULL     
         ret = get_SCSI_Report_Op_Codes_Supported_FWDL_Modes(device, supportedModes);
         if (ret != SUCCESS)
         {
-            ret = get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(device, supportedModes);
+            reportAllAttempted = true;
+            ret = get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(device, supportedModes,
+                                                                    &reportedWriteBuffer10Modes,
+                                                                    &reportedWriteBuffer16Modes);
+            reportAllValid = ret == SUCCESS;
+        }
+    }
+    bool fullBufferReported = supportedModes->fullBuffer && !supportedModes->scsiInfoPossiblyIncomplete;
+    if (!device->drive_info.passThroughHacks.scsiHacks.noReportSupportedOperations)
+    {
+        if (!reportAllAttempted)
+        {
+            fwdlSupportedModes reported;
+            M_INITIALIZE_STRUCTURE(&reported, sizeof(reported));
+            const eReturnValues reportRet = get_SCSI_Report_All_Op_Codes_Supported_FWDL_Modes(
+                device, &reported, &reportedWriteBuffer10Modes, &reportedWriteBuffer16Modes);
+            if (reportRet == MEMORY_FAILURE)
+            {
+                return reportRet;
+            }
+            if (reportRet == SUCCESS)
+            {
+                reportAllValid = true;
+                reportAllInfoPossiblyIncomplete = reported.scsiInfoPossiblyIncomplete;
+                supportedModes->downloadMicrocodeSupported |= reported.downloadMicrocodeSupported;
+                supportedModes->fullBuffer |= reported.fullBuffer;
+                supportedModes->temporaryFullBuffer |= reported.temporaryFullBuffer;
+                supportedModes->segmented |= reported.segmented;
+                supportedModes->temporarySegmented |= reported.temporarySegmented;
+                supportedModes->deferred |= reported.deferred;
+                supportedModes->deferredSelectActivation |= reported.deferredSelectActivation;
+                supportedModes->activateDeferred |= reported.activateDeferred;
+                supportedModes->writeBuffer16Supported |= reported.writeBuffer16Supported;
+                supportedModes->additionalMicrocodeStatus |= reported.additionalMicrocodeStatus;
+            }
+        }
+        static const eWriteBufferMode writeBuffer16Modes[] = {
+            SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE,
+            SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE,
+            SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_DEFER,
+            SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER,
+            SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE,
+            SCSI_WB_DL_MICROCODE_OFFSETS_ACTIVATE,
+            SCSI_WB_ACTIVATE_DEFERRED_MICROCODE
+        };
+        for (size_t i = 0; i < sizeof(writeBuffer16Modes) / sizeof(writeBuffer16Modes[0]); ++i)
+        {
+            const eWriteBufferMode mode = writeBuffer16Modes[i];
+            bool supported = (reportedWriteBuffer16Modes & (UINT32_C(1) << mode)) != 0;
+            if (!supported && device->drive_info.scsiVersion >= SCSI_VERSION_SPC_3)
+            {
+                scsiOperationCodeInfoRequest request;
+                M_INITIALIZE_STRUCTURE(&request, sizeof(request));
+                request.operationCode = WRITE_BUFFER_16_CMD;
+                request.serviceActionValid = true;
+                request.serviceAction = C_CAST(uint16_t, mode);
+                const eSCSICmdSupport support = is_SCSI_Operation_Code_Supported(device, &request);
+                supported = !request.requestRetriedWithoutSA &&
+                            (support == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD ||
+                             support == SCSI_CMD_SUPPORT_SUPPORTED_VENDOR_SPECIFIC);
+            }
+            if (supported)
+            {
+                reportedWriteBuffer16Modes |= UINT32_C(1) << mode;
+                supportedModes->writeBuffer16Supported = true;
+                switch (mode)
+                {
+                case SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE: supportedModes->fullBuffer = true; break;
+                case SCSI_WB_DL_MICROCODE_TEMP_ACTIVATE: supportedModes->temporaryFullBuffer = true; break;
+                case SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_ACTIVATE: supportedModes->segmented = true; break;
+                case SCSI_WB_DL_MICROCODE_OFFSETS_ACTIVATE: supportedModes->temporarySegmented = true; break;
+                case SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_DEFER: supportedModes->deferred = true; break;
+                case SCSI_WB_DL_MICROCODE_OFFSETS_SAVE_SELECT_ACTIVATE_DEFER:
+                    supportedModes->deferredSelectActivation = true;
+                    break;
+                case SCSI_WB_ACTIVATE_DEFERRED_MICROCODE: supportedModes->activateDeferred = true; break;
+                default: break;
+                }
+                if (mode != SCSI_WB_ACTIVATE_DEFERRED_MICROCODE)
+                {
+                    supportedModes->downloadMicrocodeSupported = true;
+                }
+            }
+        }
+        if (!supportedModes->additionalMicrocodeStatus &&
+            device->drive_info.scsiVersion >= SCSI_VERSION_SPC_5)
+        {
+            scsiOperationCodeInfoRequest request;
+            M_INITIALIZE_STRUCTURE(&request, sizeof(request));
+            request.operationCode = READ_BUFFER_CMD;
+            request.serviceActionValid = true;
+            request.serviceAction = SCSI_RB_READ_MICROCODE_STATUS;
+            const eSCSICmdSupport support = is_SCSI_Operation_Code_Supported(device, &request);
+            supportedModes->additionalMicrocodeStatus =
+                !request.requestRetriedWithoutSA &&
+                (support == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD ||
+                 support == SCSI_CMD_SUPPORT_SUPPORTED_VENDOR_SPECIFIC);
+        }
+        if (supportedModes->additionalMicrocodeStatus)
+        {
+            const eReturnValues statusRet = get_SCSI_FWDL_Microcode_Status(device, 0, supportedModes);
+            if (statusRet == MEMORY_FAILURE)
+            {
+                return statusRet;
+            }
+            if (statusRet != SUCCESS && device->deviceVerbosity > VERBOSITY_QUIET)
+            {
+                printf("Warning: SCSI microcode status unavailable (status %d).\n", C_CAST(int, statusRet));
+            }
         }
     }
     get_SCSI_ReadBuffer_FWDL_Boundary(device, supportedModes);
 
+    fullBufferReported |= ((reportedWriteBuffer10Modes | reportedWriteBuffer16Modes) &
+                           (UINT32_C(1) << SCSI_WB_DL_MICROCODE_SAVE_ACTIVATE)) != 0;
     get_Seagate_SCSI_Supported_FWDL_Modes(device, supportedModes);
+    supportedModes->scsiInfoPossiblyIncomplete |= reportAllInfoPossiblyIncomplete;
+    if (supportedModes->driveOffsetBoundaryInBytes == 0)
+    {
+        supportedModes->fullBuffer = fullBufferReported;
+        supportedModes->segmented = false;
+        supportedModes->temporarySegmented = false;
+        supportedModes->deferred = false;
+        supportedModes->deferredSelectActivation = false;
+    }
+    if (scsiModes != M_NULLPTR)
+    {
+        scsiModes->writeBuffer10Modes = reportedWriteBuffer10Modes;
+        scsiModes->writeBuffer16Modes = reportedWriteBuffer16Modes;
+        scsiModes->reportAllValid = reportAllValid;
+    }
 
     supportedModes->firmwareSlotInfo.firmwareSlotInfoValid = true;
     supportedModes->firmwareSlotInfo.activeSlot            = 1;
@@ -2112,7 +2730,11 @@ static eReturnValues set_Recommended_FWDL_Mode(const tDevice* M_NONNULL       de
     {
         // this function only ever receives the current layout (eFirmwareUpdateMode values);
         // the old version < 2 eDownloadMode lookup went away with legacy in-place fills
-        if ((supportedModes->deferred || supportedModes->deferredSelectActivation) &&
+        if (get_Device_DriveType(device) == SCSI_DRIVE && supportedModes->driveOffsetBoundaryInBytes == 0)
+        {
+            supportedModes->recommendedDownloadMode = FWDL_UPDATE_MODE_FULL;
+        }
+        else if ((supportedModes->deferred || supportedModes->deferredSelectActivation) &&
             !get_Hack_SCSI_WriteBuffer_No_Deferred_Download(device))
         {
             // SAS spec says this should ALWAYS be true, but lets handle non-compliant devices gracefully
@@ -2151,8 +2773,11 @@ static eReturnValues set_Recommended_FWDL_Mode(const tDevice* M_NONNULL       de
 M_PARAM_RO(1)
 M_PARAM_RW(2)
 static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL       device,
-                                                        ptrFwdlSupportedModes M_NONNULL supportedModes)
+                                                        ptrFwdlSupportedModes M_NONNULL supportedModes,
+                                                        fwdlSCSICommandModes* M_NULLABLE scsiModes)
 {
+    supportedModes->additionalMicrocodeStatus = false;
+    supportedModes->microcodeStatusValid = false;
     switch (get_Device_DriveType(device))
     {
     case ATA_DRIVE:
@@ -2162,7 +2787,10 @@ static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL
         get_NVMe_Supported_FWDL_Modes(device, supportedModes);
         break;
     case SCSI_DRIVE:
-        get_SCSI_Supported_FWDL_Modes(device, supportedModes);
+        if (get_SCSI_Supported_FWDL_Modes(device, supportedModes, scsiModes) == MEMORY_FAILURE)
+        {
+            return MEMORY_FAILURE;
+        }
         break;
     default:
         return NOT_SUPPORTED;
@@ -2206,6 +2834,9 @@ OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes_V2(const tDevice* 
     const bool isCurrentLayout = supportedModes != M_NULLPTR &&
                                  supportedModes->size >= sizeof(fwdlSupportedModes) &&
                                  supportedModes->version >= FWDL_MODES_SUPPORTED_VERSION;
+    const bool isV3Layout = supportedModes != M_NULLPTR &&
+                            supportedModes->size >= sizeof(fwdlSupportedModesV3) &&
+                            supportedModes->version == FWDL_MODES_SUPPORTED_VERSION_V3;
     // the frozen legacy version 1 and 2 layouts are byte-identical in memory, so one check covers both
     const bool isLegacyLayout = supportedModes != M_NULLPTR &&
                                 supportedModes->size == sizeof(supportedDLModes) &&
@@ -2214,7 +2845,29 @@ OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes_V2(const tDevice* 
 
     if (isCurrentLayout)
     {
-        ret = fwdl_Discover_Supported_FWDL_Modes(device, supportedModes);
+        const size_t callerSize = supportedModes->size;
+        const uint32_t callerVersion = supportedModes->version;
+        M_INITIALIZE_STRUCTURE(supportedModes, sizeof(*supportedModes));
+        supportedModes->size = callerSize;
+        supportedModes->version = callerVersion;
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, supportedModes, M_NULLPTR);
+    }
+    else if (isV3Layout)
+    {
+        fwdlSupportedModes current;
+        M_INITIALIZE_STRUCTURE(&current, sizeof(current));
+        current.version = FWDL_MODES_SUPPORTED_VERSION;
+        current.size = sizeof(current);
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, &current, M_NULLPTR);
+        if (ret == SUCCESS)
+        {
+            current.version = FWDL_MODES_SUPPORTED_VERSION_V3;
+            current.size = supportedModes->size;
+            M_IGNORE_SAFE_ERRNO_CALL(
+                safe_memcpy(supportedModes, supportedModes->size, &current,
+                            offsetof(fwdlSupportedModes, additionalMicrocodeStatus)),
+                "Caller validated as a version 3 layout");
+        }
     }
     else if (isLegacyLayout)
     {
@@ -2224,7 +2877,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_Supported_FWDL_Modes_V2(const tDevice* 
         M_INITIALIZE_STRUCTURE(&current, sizeof(current));
         current.version = FWDL_MODES_SUPPORTED_VERSION;
         current.size    = sizeof(fwdlSupportedModes);
-        ret = fwdl_Discover_Supported_FWDL_Modes(device, &current);
+        ret = fwdl_Discover_Supported_FWDL_Modes(device, &current, M_NULLPTR);
         if (ret == SUCCESS)
         {
             supportedDLModes legacy;
@@ -2256,6 +2909,79 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes(const tDevice* M_NONNULL d
     show_Supported_FWDL_Modes_V2(device, &current);
 }
 
+static const char* fwdl_Activated_Microcode_Status_Description(SCSIActivatedMicrocodeStatus status)
+{
+    switch (status)
+    {
+    case SCSI_ACTIVATED_MICROCODE_STATUS_NOT_REPORTED: return "Not reported";
+    case SCSI_ACTIVATED_MICROCODE_STATUS_VALID: return "Valid";
+    case SCSI_ACTIVATED_MICROCODE_STATUS_INVALID: return "Not valid";
+    case SCSI_ACTIVATED_MICROCODE_STATUS_NOT_FULL_IMAGE: return "Not a full image";
+    default: return "Reserved";
+    }
+}
+
+static const char* fwdl_Redundant_Microcode_Status_Description(SCSIRedundantMicrocodeStatus status)
+{
+    switch (status)
+    {
+    case SCSI_REDUNDANT_MICROCODE_STATUS_NOT_REPORTED: return "Not reported";
+    case SCSI_REDUNDANT_MICROCODE_STATUS_VALID_COPY: return "At least one valid copy";
+    case SCSI_REDUNDANT_MICROCODE_STATUS_NO_VALID_COPY: return "No valid copy";
+    case SCSI_REDUNDANT_MICROCODE_STATUS_NOT_FULL_IMAGE: return "Not a full image";
+    default: return "Reserved";
+    }
+}
+
+static const char* fwdl_Download_Microcode_Status_Description(SCSIDownloadMicrocodeStatus status)
+{
+    switch (status)
+    {
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_IDLE: return "No download in progress";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_AWAITING_DATA: return "Download in progress; awaiting data";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_SAVING_FOR_ACTIVATION: return "Saving for activation";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_SAVING_DEFERRED: return "Saving deferred microcode";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_ACTIVATION_NOT_REPORTED:
+        return "Deferred download complete; activation events not reported";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_HARD_RESET_OR_POWER_ON:
+        return "Deferred download complete; activation after hard reset or power on";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_POWER_ON:
+        return "Deferred download complete; activation after power on";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_RESET_POWER_OR_OTHER:
+        return "Deferred download complete; activation by command, hard reset, power on, or other event";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_ONLY:
+        return "Deferred download complete; activation by command only";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_LU_ONLY_OR_OTHER:
+        return "Deferred download complete; activation by command (this logical unit only), hard reset, power on, or other event";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_INVALID_COMMAND_FIELD:
+        return "Invalid WRITE BUFFER field; microcode discarded";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_INVALID_IMAGE: return "Invalid image; microcode discarded";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_TIMEOUT: return "Vendor timeout; microcode discarded";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_INTERNAL_ERROR_NO_VALID_IMAGE:
+        return "Internal error; no valid persistent image";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_INTERNAL_ERROR_VALID_IMAGE:
+        return "Internal error; valid persistent image available";
+    case SCSI_DOWNLOAD_MICROCODE_STATUS_ACTIVATION_WITHOUT_DEFERRED_IMAGE:
+        return "Activation requested without deferred microcode";
+    default:
+        if ((status >= SCSI_DOWNLOAD_MICROCODE_STATUS_SES_INTERIM_FIRST &&
+             status <= SCSI_DOWNLOAD_MICROCODE_STATUS_SES_INTERIM_LAST) ||
+            (status >= SCSI_DOWNLOAD_MICROCODE_STATUS_SES_ERROR_FIRST &&
+             status <= SCSI_DOWNLOAD_MICROCODE_STATUS_SES_ERROR_LAST))
+        {
+            return "Restricted (see SES)";
+        }
+        if ((status >= SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_NONERROR_FIRST &&
+             status <= SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_NONERROR_LAST) ||
+            (status >= SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_ERROR_FIRST &&
+             status <= SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_ERROR_LAST))
+        {
+            return "Vendor specific";
+        }
+        return "Reserved";
+    }
+}
+
 M_PARAM_RO(1)
 M_PARAM_RO(2)
 OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes_V2(const tDevice* M_NONNULL       device,
@@ -2269,13 +2995,16 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes_V2(const tDevice* M_NONNUL
                                 supportedModes->size == sizeof(supportedDLModes) &&
                                 supportedModes->version >= SUPPORTED_FWDL_MODES_VERSION_V1 &&
                                 supportedModes->version <= SUPPORTED_FWDL_MODES_VERSION_V2;
+    const bool isV3Layout = supportedModes != M_NULLPTR &&
+                            supportedModes->size >= sizeof(fwdlSupportedModesV3) &&
+                            supportedModes->version == FWDL_MODES_SUPPORTED_VERSION_V3;
     fwdlSupportedModes current;
 
     if (isCurrentLayout)
     {
         current = *supportedModes;
     }
-    else if (device == M_NULLPTR || !isLegacyLayout ||
+    else if (device == M_NULLPTR || (!isLegacyLayout && !isV3Layout) ||
              !fwdl_Import_To_Current(device, &current, supportedModes, supportedModes->size))
     {
         return;
@@ -2385,7 +3114,14 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes_V2(const tDevice* M_NONNUL
                 print_str("Write Buffer 16 (64-bit offsets) supported: Yes\n");
             }
             // additional drive requirements
-            printf("Buffer Offset required (Bytes): %" PRIu32 "\n", current.driveOffsetBoundaryInBytes);
+            if (current.driveOffsetBoundaryInBytes == 0)
+            {
+                print_str("Buffer Offset: Only offset zero is supported\n");
+            }
+            else
+            {
+                printf("Buffer Offset required (Bytes): %" PRIu32 "\n", current.driveOffsetBoundaryInBytes);
+            }
             switch (current.codeActivation)
             {
             case SCSI_MICROCODE_ACTIVATE_BEFORE_COMMAND_COMPLETION:
@@ -2460,6 +3196,33 @@ OPENSEA_OPERATIONS_API void show_Supported_FWDL_Modes_V2(const tDevice* M_NONNUL
                     }
                     printf(": %s\n", slotRevision);
                 }
+            }
+        }
+        if (current.additionalMicrocodeStatus)
+        {
+            print_str("Additional Microcode Status: Supported\n");
+            if (current.microcodeStatusValid)
+            {
+                printf("Microcode Status Buffer ID: %" PRIu8 "\n", current.microcodeStatusBufferID);
+                printf("Activated Microcode Status: 0x%02X (%s)\n",
+                       C_CAST(unsigned int, current.activatedMicrocodeStatus),
+                       fwdl_Activated_Microcode_Status_Description(current.activatedMicrocodeStatus));
+                printf("Redundant Microcode Status: 0x%02X (%s)\n",
+                       C_CAST(unsigned int, current.redundantMicrocodeStatus),
+                       fwdl_Redundant_Microcode_Status_Description(current.redundantMicrocodeStatus));
+                printf("Download Microcode Status: 0x%02X (%s)\n",
+                       C_CAST(unsigned int, current.downloadMicrocodeStatus),
+                       fwdl_Download_Microcode_Status_Description(current.downloadMicrocodeStatus));
+                printf("Maximum Microcode Image Size (Bytes): %" PRIu32 "%s\n",
+                       current.downloadMicrocodeMaximumSize,
+                       current.downloadMicrocodeMaximumSize == 0 ? " (no usable maximum reported)" : "");
+                printf("Expected Buffer Offset: 0x%08" PRIX32 "%s\n",
+                       current.downloadMicrocodeExpectedBufferOffset,
+                       current.downloadMicrocodeExpectedBufferOffset == UINT32_MAX ? " (arbitrary offsets accepted)" : "");
+            }
+            else
+            {
+                print_str("Microcode Status: Unavailable\n");
             }
         }
         if (current.scsiInfoPossiblyIncomplete)
@@ -2615,6 +3378,14 @@ static uint32_t get_fwdl_segment_size_from_dev_limits(const tDevice* M_NONNULL  
     const uint32_t minBytes = fwdlSupport.minSegmentSizeBytes;
     const uint32_t maxBytes = fwdlSupport.maxSegmentSizeBytes;
     uint32_t     updateLen  = 0;
+    const uint32_t cap = maxBytes == UINT32_MAX ? devXferSizeBytes : M_Min(maxBytes, devXferSizeBytes);
+    if (get_Device_DriveType(device) == SCSI_DRIVE && microcodelength > 0 &&
+        microcodelength <= cap && microcodelength >= minBytes &&
+        microcodelength < M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1)))
+    {
+        // A single command starts at offset zero, regardless of the offset boundary.
+        return cap;
+    }
     if (minBytes == 0 && maxBytes == UINT32_MAX)
     {
         // No minimum or maximum required by the device, so make sure this will simply "just work"
@@ -2721,7 +3492,11 @@ static uint32_t fwdl_Get_Segment_Size_For_Microcode_ByValue(const tDevice* M_NON
             const uint32_t minBytes = fwdlSupport.minSegmentSizeBytes;
             const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
             const uint32_t remainder = microcodelength % updateLen;
-            if (updateLen < minBytes || (remainder != 0 && remainder < minBytes) || updateLen % boundary != 0)
+            const bool singleScsiTransfer = get_Device_DriveType(device) == SCSI_DRIVE &&
+                                            microcodelength > 0 && microcodelength <= updateLen &&
+                                            microcodelength >= minBytes;
+            if (!singleScsiTransfer &&
+                (updateLen < minBytes || (remainder != 0 && remainder < minBytes) || updateLen % boundary != 0))
             {
                 updateLen = fwdl_Pick_Compliant_Segment_Size(updateLen, microcodelength, fwdlSupport);
             }
@@ -2780,6 +3555,13 @@ OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode_V2(const tDe
     return fwdl_Get_Segment_Size_For_Microcode_ByValue(device, requestedSize, current, microcodelength);
 }
 
+static uint16_t fwdl_Bytes_To_Legacy_Blocks(uint32_t bytes)
+{
+    return bytes % UINT32_C(512) == 0 && bytes / UINT32_C(512) <= UINT16_MAX
+               ? M_STATIC_CAST(uint16_t, bytes / UINT32_C(512))
+               : UINT16_C(0);
+}
+
 //! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
 //! firmware download segment size that should work best with the given input values on this
 //! specific device.
@@ -2799,11 +3581,9 @@ OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size(const tDevice* M_NONNULL d
         return 0;
     }
     // call the current API directly to avoid self-deprecation warnings in this translation unit
-    return M_STATIC_CAST(
-        uint16_t,
-        get_fwdl_segment_size_for_microcode_V2(
-            device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), &current, 0) /
-            UINT32_C(512));
+    const uint32_t bytes = get_fwdl_segment_size_for_microcode_V2(
+        device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), &current, 0);
+    return fwdl_Bytes_To_Legacy_Blocks(bytes);
 }
 
 M_PARAM_RO(1)
@@ -2812,9 +3592,7 @@ OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size_V2(const tDevice* M_NONNUL
                                                           uint16_t                 requestedSize,
                                                           const ptrFwdlSupportedModes M_NONNULL fwdlSupport)
 {
-    return M_STATIC_CAST(
-        uint16_t,
-        get_fwdl_segment_size_for_microcode_V2(
-            device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), fwdlSupport, 0) /
-            UINT32_C(512));
+    const uint32_t bytes = get_fwdl_segment_size_for_microcode_V2(
+        device, M_STATIC_CAST(uint32_t, requestedSize) * UINT32_C(512), fwdlSupport, 0);
+    return fwdl_Bytes_To_Legacy_Blocks(bytes);
 }

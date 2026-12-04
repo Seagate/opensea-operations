@@ -114,9 +114,17 @@ extern "C"
 
     //! \brief This function takes a tDevice with a \a firmwareUpdateData structure that specifies how to
     //! perform the firmware update. See the \a firmwareUpdateData structure for details on the update parameters.
-    //! \note SCSI downloads currently use WRITE BUFFER(10), whose offset and transfer length fields are
-    //! limited to 0xFFFFFF bytes. ATA images are limited to 65535 512-byte sectors.
-    //! Images and segments larger than these limits are rejected.
+    //! \note ATA images are limited to the practical maximum of 33,553,920 bytes. SCSI images use the
+    //! same practical limit unless the device reports a nonzero maximum via READ BUFFER mode 0Fh.
+    //! This conservative default reflects normal segmented updates, where OS and transport limits
+    //! generally prevent a maximum-length transfer at the largest command offset.
+    //! SCSI downloads use WRITE BUFFER(10) when every command's offset and length fit its 24-bit
+    //! fields. Otherwise WRITE BUFFER(16) is used only if the selected mode is reported supported.
+    //! WRITE BUFFER(16) has a 64-bit offset and a 32-bit transfer length; the image length exposed
+    //! by this API remains limited to 32 bits. OS and device limits may be smaller.
+    //! The READ BUFFER transport does not report the actual response length; a successful short
+    //! response may therefore produce an incorrect reported maximum.
+    //! ATA per-command transfers are limited to 65535 512-byte sectors.
     //! In automatic mode, when SCSI mode Dh is selected without reported activation-command support,
     //! all advertised activation events are selected. Firmware may activate on any of those events;
     //! the meaning of a vendor-specific event is device-dependent.
@@ -125,11 +133,12 @@ extern "C"
     //! Updated on completion with the actual segment size used and timing information.
     //! \retval SUCCESS on successful completion
     //! \retval FAILURE is failed to update firmware or a command segment failed to issue
-    //! \retval NOT_SUPPORTED firmware update is not supported on the device or the device reported the firmware is incompatible.
+    //! \retval NOT_SUPPORTED firmware update is not supported on the device, automatic mode could not
+    //! determine a supported download mode, or the device reported the firmware is incompatible.
     //! \retval POWER_CYCLE_REQUIRED activation requires a power cycle, or an automatic deferred download completed
     //! without reported activation-command support. In the latter case, activation after a power cycle is not guaranteed.
     //! \retval BAD_PARAMETER if an ATA or NVMe image or explicitly requested segment size is not aligned.
-    //! \retval TRANSFER_SIZE_UNAVAILABLE if the image or selected segment exceeds a command limit,
+    //! \retval TRANSFER_SIZE_UNAVAILABLE if the image, segment offset, or segment length exceeds a command limit,
     //! or no usable automatic segment size can be selected.
     M_PARAM_RO(1)
     M_PARAM_RW(2)
@@ -147,6 +156,58 @@ extern "C"
         SCSI_MICROCODE_ACTIVATE_AFTER_EVENT               = 2, //!< The device activates microcode after a vendor specific event, power on event, or hard reset event
         SCSI_MICROCODE_ACTIVATE_RESERVED                  = 3  //!< This value is currently reserved for future use.
     } SCSIMicrocodeActivation;
+
+    //! \brief ACTIVATED MICROCODE STATUS values from SPC-7 READ BUFFER mode 0Fh.
+    typedef enum eSCSIActivatedMicrocodeStatus
+    {
+        SCSI_ACTIVATED_MICROCODE_STATUS_NOT_REPORTED = 0x00,
+        SCSI_ACTIVATED_MICROCODE_STATUS_VALID = 0x01,
+        SCSI_ACTIVATED_MICROCODE_STATUS_INVALID = 0x02,
+        SCSI_ACTIVATED_MICROCODE_STATUS_NOT_FULL_IMAGE = 0x03,
+        SCSI_ACTIVATED_MICROCODE_STATUS_RESERVED_FIRST = 0x04,
+        SCSI_ACTIVATED_MICROCODE_STATUS_RESERVED_LAST = 0xFF
+    } SCSIActivatedMicrocodeStatus;
+
+    //! \brief REDUNDANT MICROCODE STATUS values from SPC-7 READ BUFFER mode 0Fh.
+    typedef enum eSCSIRedundantMicrocodeStatus
+    {
+        SCSI_REDUNDANT_MICROCODE_STATUS_NOT_REPORTED = 0x00,
+        SCSI_REDUNDANT_MICROCODE_STATUS_VALID_COPY = 0x01,
+        SCSI_REDUNDANT_MICROCODE_STATUS_NO_VALID_COPY = 0x02,
+        SCSI_REDUNDANT_MICROCODE_STATUS_NOT_FULL_IMAGE = 0x03,
+        SCSI_REDUNDANT_MICROCODE_STATUS_RESERVED_FIRST = 0x04,
+        SCSI_REDUNDANT_MICROCODE_STATUS_RESERVED_LAST = 0xFF
+    } SCSIRedundantMicrocodeStatus;
+
+    //! \brief DOWNLOAD MICROCODE STATUS values from SPC-7 READ BUFFER mode 0Fh.
+    //! \note Restricted ranges are defined by SES; vendor-specific and reserved values are preserved.
+    typedef enum eSCSIDownloadMicrocodeStatus
+    {
+        SCSI_DOWNLOAD_MICROCODE_STATUS_IDLE = 0x00,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SES_INTERIM_FIRST = 0x01,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SES_INTERIM_LAST = 0x1F,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_AWAITING_DATA = 0x21,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SAVING_FOR_ACTIVATION = 0x22,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SAVING_DEFERRED = 0x23,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_ACTIVATION_NOT_REPORTED = 0x30,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_HARD_RESET_OR_POWER_ON = 0x31,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_POWER_ON = 0x32,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_RESET_POWER_OR_OTHER = 0x33,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_ONLY = 0x34,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_DEFERRED_COMMAND_LU_ONLY_OR_OTHER = 0x35, //!< Command activation affects only this logical unit.
+        SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_NONERROR_FIRST = 0x70,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_NONERROR_LAST = 0x7F,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SES_ERROR_FIRST = 0x80,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_SES_ERROR_LAST = 0x8F,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_INVALID_COMMAND_FIELD = 0x90,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_INVALID_IMAGE = 0x91,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_TIMEOUT = 0x92,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_INTERNAL_ERROR_NO_VALID_IMAGE = 0x93,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_INTERNAL_ERROR_VALID_IMAGE = 0x94,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_ACTIVATION_WITHOUT_DEFERRED_IMAGE = 0x95,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_ERROR_FIRST = 0xF0,
+        SCSI_DOWNLOAD_MICROCODE_STATUS_VENDOR_ERROR_LAST = 0xFF
+    } SCSIDownloadMicrocodeStatus;
 
     enum {
         FIRMWARE_SLOT_REVISION_LEN = 9 //!< Length of the firmware slot revision string, including the null terminator
@@ -225,7 +286,8 @@ extern "C"
         uint32_t maxSegmentSize; //!< \deprecated Maximum segment size in 512B blocks. May not be
                                    //!< accurate for SAS. All F's means no maximum.
         uint16_t recommendedSegmentSize; //!< \deprecated Recommended segment size in 512B
-                                          //!< blocks. Check SAS.
+                                          //!< blocks. UINT16_MAX means unavailable or not exactly
+                                          //!< representable. Check SAS.
         uint8_t  driveOffsetBoundary;    //!< Drive offset boundary. This is 2^<value>.
         uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes.
         eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode
@@ -244,7 +306,7 @@ extern "C"
 //! \a SUPPORTED_FWDL_MODES_VERSION. The value is carried in the structure's \a version field;
 //! \a size and \a version identify the layout.
 //! \note Defined starting at 3 to ensure difference from legacy structure above
-#define FWDL_MODES_SUPPORTED_VERSION 3
+#define FWDL_MODES_SUPPORTED_VERSION 4
 
 
     //! \brief Structure representing the supported download modes by a device.
@@ -280,15 +342,15 @@ extern "C"
         bool     deferredPowerCycleActivationSupported;     //!< Indicates if deferred power cycle activation is supported. SATA will always set this to true.
         bool     deferredHardResetActivationSupported;      //!< Indicates if deferred hard reset activation is supported. SAS only.
         bool     deferredVendorSpecificActivationSupported; //!< Indicates if deferred vendor-specific activation is supported. SAS only.
-        bool     writeBuffer16Supported; //!< SCSI only. Specifies that the Write Buffer 16 command (64-bit offsets)
-                                          //!< is supported for firmware updates. This allows for much larger firmware
-                                          //!< images than the 10-byte version of the command.
+        bool     writeBuffer16Supported; //!< SCSI only. At least one WRITE BUFFER(16) firmware download
+                                          //!< mode was reported supported; the selected mode is checked separately.
         uint8_t reservedByte; //!< Reserved for future use, should be set to 0.
         uint32_t minSegmentSizeBytes; //!< Minimum transfer size in bytes. 0 = no minimum.
         uint32_t maxSegmentSizeBytes; //!< Maximum transfer size in bytes. UINT32_MAX = no maximum.
         uint32_t recommendedTransferSizeBytes; //!< Recommended transfer size in bytes. 0 = not determinable.
         uint32_t driveOffsetBoundaryInBytes; //!< Drive offset boundary in bytes. Automatic selection aligns
                                               //!< segment sizes to this boundary; a final SCSI segment may be shorter.
+                                              //!< SCSI discovery returns 0 when only offset zero is representable.
         eFirmwareUpdateMode     recommendedDownloadMode; //!< The recommended firmware update mode for this device
                                                          //!< and the OS currently in use.
         SCSIMicrocodeActivation codeActivation; //!< SAS Only field that describes how it handles the activation
@@ -296,6 +358,14 @@ extern "C"
         eMLU multipleLogicalUnitsAffected;      //! This will only be set for multi-lun devices (SAS). NVMe will set this since firmware updates affect all namespaces on the controller
         firmwareSlotInfo firmwareSlotInfo; //! NVMe firmware slot info. This may be unused on SAS/SATA or populate only a couple fields since these interfaces do not support multiple firmware slots.
         uint8_t padBytes[3]; //!< Padding to align the structure to 4 bytes after the firmwareslot info.
+        bool additionalMicrocodeStatus; //!< SCSI: READ BUFFER mode 0Fh was reported as supported. \since V4
+        bool microcodeStatusValid; //!< The following status fields were successfully read. \since V4
+        uint8_t microcodeStatusBufferID; //!< Buffer ID for the status fields. \since V4
+        SCSIActivatedMicrocodeStatus activatedMicrocodeStatus; //!< SPC activated microcode status. \since V4
+        SCSIRedundantMicrocodeStatus redundantMicrocodeStatus; //!< SPC redundant microcode status. \since V4
+        SCSIDownloadMicrocodeStatus downloadMicrocodeStatus; //!< SPC download microcode status. \since V4
+        uint32_t downloadMicrocodeMaximumSize; //!< Maximum image size in bytes; 0 is treated as unknown. \since V4
+        uint32_t downloadMicrocodeExpectedBufferOffset; //!< Next expected byte offset; UINT32_MAX means arbitrary. \since V4
     } fwdlSupportedModes, *ptrFwdlSupportedModes;
 
     //! \brief Sets the firmware download segment/transfer size on a version 4
@@ -322,10 +392,13 @@ extern "C"
     //! operation codes" command or do not return very good information on the supported "write buffer" modes as
     //! allowed in newer specifications on the extended inquiry VPD page.
     //! SCSI segment limits inferred from CDB usage data are estimates, not necessarily actual device limits.
+    //! READ BUFFER mode 0Fh is issued for buffer ID 0 only when REPORT SUPPORTED OPERATION CODES
+    //! reports that mode. A false additionalMicrocodeStatus does not prove that the mode is unsupported.
     //! \param[in] device tDevice to query
     //! \param[in] supportedModes pointer to a \a fwdlSupportedModes structure that will be filled in with valid
-    //! information if this function completes successfully. Frozen version 1 and 2 structures are
-    //! still accepted and are translated from the current layout before return.
+    //! information if this function completes successfully. Frozen version 1, 2 and 3 structures are
+    //! still accepted and are translated from the current layout before return. Current-layout output
+    //! fields are reset before discovery, so the same structure may be reused for another device.
     //! \retval SUCCESS on successful completion
     //! \retval FAILURE on failure
     //! \retval NOT_SUPPORTED if the device does not support getting this information
@@ -345,7 +418,7 @@ extern "C"
     //! \brief This function will print out the supported firmware information reported by the drive to stdout.
     //! \param[in] device tDevice used for the support query
     //! \param[in] supportedModes pointer to a supported download modes structure (current
-    //! \a fwdlSupportedModes layout, or frozen version 1/2 layouts, which are translated
+    //! \a fwdlSupportedModes layout, or frozen version 1/2/3 layouts, which are translated
     //! internally) that has been filled in with valid information.
     M_PARAM_RO(1)
     M_PARAM_RO(2)
@@ -377,7 +450,7 @@ extern "C"
     //! \brief Calculates the appropriate transfer size for segmented and deferred download modes.
     //! \details Pointer-based replacement for get_fwdl_segment_size_for_microcode(). The supported
     //! modes are passed by pointer, so the current \a fwdlSupportedModes layout and the frozen
-    //! version 1 and 2 layouts are all accepted based on their \a size and \a version fields (the
+    //! version 1, 2 and 3 layouts are all accepted based on their \a size and \a version fields (the
     //! parameter is declared as a \a ptrFwdlSupportedModes pointer; \a size is the primary layout
     //! discriminator, with \a version as a secondary check). The \c _V2 suffix marks the second
     //! generation of this function (pointer-based, any supported layout) - it is not a
@@ -405,7 +478,8 @@ extern "C"
     //! \param[in] requestedSize = requested transfer size in 512B blocks. If non-zero, this value is returned
     //! as-is (i.e., an override of auto-detection). If 0, the size is auto-selected from the supported modes.
     //! \param[in] fwdlSupport = version 2 supported DL modes structure with valid info for the device
-    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements.
+    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements,
+    //! or if the selected byte size cannot be represented exactly in 16-bit 512B blocks.
     //! \deprecated Legacy ABI: \a fwdlSupport is passed by value and the parameter is frozen at the
     //! version 2 layout so already-compiled callers keep a compatible argument size. Use
     //! get_fwdl_segment_size_for_microcode_V2() with byte-valued sizes instead.
@@ -419,7 +493,7 @@ extern "C"
     //! \brief This function takes a device handle, requestedSize, and fwdlSupport, and finds the
     //! firmware download segment size that should work best with the given input values on this specific device.
     //! \details Pointer-based replacement for get_fwdl_segment_size(). The supported modes are passed
-    //! by pointer, so the current \a fwdlSupportedModes layout and the frozen version 1 and 2
+    //! by pointer, so the current \a fwdlSupportedModes layout and the frozen version 1, 2 and 3
     //! layouts are all accepted based on their \a size and \a version fields (the parameter is
     //! declared as a \a ptrFwdlSupportedModes pointer; \a size is the primary layout discriminator,
     //! with \a version as a secondary check since version numbers overlap between the current
@@ -430,7 +504,8 @@ extern "C"
     //! \param[in] requestedSize = requested transfer size in 512B blocks. If non-zero, this value is returned
     //! as-is (i.e., an override of auto-detection). If 0, the size is auto-selected from the supported modes.
     //! \param[in] fwdlSupport = pointer to a supported DL modes structure with valid info for the device
-    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements.
+    //! \return the selected segment size in 512B blocks. 0 if no size could meet the device and OS requirements,
+    //! or if the selected byte size cannot be represented exactly in 16-bit 512B blocks.
     //! \deprecated The 512B block-unit size is a legacy convention from the pre-byte layouts. Use
     //! get_fwdl_segment_size_for_microcode_V2() with byte-valued sizes instead.
     M_DEPRECATED_REASON("512B block units are legacy; use get_fwdl_segment_size_for_microcode_V2() with byte-sized "
