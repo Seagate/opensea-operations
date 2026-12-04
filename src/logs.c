@@ -1334,7 +1334,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History_Size(const tDevice* 
         uint16_t directoryLength = M_BytesTo2ByteValue(errorHistoryDirectory[30], errorHistoryDirectory[31]);
 #define SCSI_ERROR_HISTORY_DIRECTORY_DESC_START 32
         for (uint32_t directoryIter = SCSI_ERROR_HISTORY_DIRECTORY_DESC_START;
-             directoryIter < C_CAST(uint32_t, directoryLength + SCSI_ERROR_HISTORY_DIRECTORY_DESC_START);
+             (directoryIter + 8) <= C_CAST(uint32_t, directoryLength + SCSI_ERROR_HISTORY_DIRECTORY_DESC_START) &&
+             (directoryIter + 8) <= SCSI_ERROR_HISTORY_DIRECTORY_LEN;
              directoryIter += 8)
         {
             if (errorHistoryDirectory[directoryIter + 0] == bufferID)
@@ -1398,6 +1399,19 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
         {
             increment = historyLen;
         }
+        if (!useReadBuffer16 && increment > UINT32_C(0xFFFFFF))
+        {
+            // TODO: This cap may violate the device's READ BUFFER offset boundary for the transfer and next offset.
+            increment = UINT32_C(0xFFFFFF);
+        }
+        if (increment == 0)
+        {
+            if (device->deviceVerbosity > VERBOSITY_QUIET)
+            {
+                print_str("Error: SCSI error history has no usable transfer size.\n");
+            }
+            return TRANSFER_SIZE_UNAVAILABLE;
+        }
         historyBuffer = M_REINTERPRET_CAST(
             uint8_t*, safe_calloc_aligned(increment, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
 
@@ -1416,7 +1430,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
         {
             maxOffset = UINT64_MAX;
         }
-        for (uint64_t offset = UINT64_C(0); offset < historyLen && offset <= maxOffset; offset += increment)
+        uint64_t offset = UINT64_C(0);
+        for (; offset < historyLen && offset <= maxOffset; offset += increment)
         {
             bool dataRetrieved = false;
             if ((offset + increment) > historyLen)
@@ -1427,7 +1442,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
             }
             if (useReadBuffer16)
             {
-                if (SUCCESS == scsi_Read_Buffer_16(device, 0x1C, 0, bufferID, offset, increment, historyBuffer))
+                if (SUCCESS == scsi_Read_Buffer_16(device, SCSI_RB_ERROR_HISTORY, 0, bufferID, offset, increment, historyBuffer))
                 {
                     dataRetrieved = true;
                 }
@@ -1435,7 +1450,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
             else
             {
                 if (SUCCESS ==
-                    scsi_Read_Buffer(device, 0x1C, bufferID, C_CAST(uint32_t, offset), increment, historyBuffer))
+                    scsi_Read_Buffer(device, SCSI_RB_ERROR_HISTORY, bufferID, C_CAST(uint32_t, offset), increment, historyBuffer))
                 {
                     dataRetrieved = true;
                 }
@@ -1456,9 +1471,11 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                 {
                     if (!logFileOpened)
                     {
-                        if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_History,
-                                                                              NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
-                                                                              logName, fileExtension))
+                        const eReturnValues openRet =
+                            create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_History,
+                                                                   NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
+                                                                   logName, fileExtension);
+                        if (openRet == SUCCESS && fp_History != M_NULLPTR)
                         {
                             logFileOpened = true;
                             if (fileNameUsed != M_NULLPTR)
@@ -1475,9 +1492,13 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                         }
                         else
                         {
-                            if (fp_History->error == SEC_FILE_INSECURE_PATH)
+                            if (openRet == INSECURE_PATH)
                             {
                                 ret = INSECURE_PATH;
+                            }
+                            else if (openRet == MEMORY_FAILURE)
+                            {
+                                ret = MEMORY_FAILURE;
                             }
                             else
                             {
@@ -1485,6 +1506,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                             }
                             safe_free_aligned(&historyBuffer);
                             free_Secure_File_Info(&fp_History);
+                            break;
                         }
                     }
                     if (logFileOpened)
@@ -1516,10 +1538,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                 break;
             }
         }
-        if (historyLen > maxOffset)
+        if (ret == SUCCESS && offset < historyLen)
         {
-            // size of error history is greater than the maximum possible offset for the read buffer command, then need
-            // to return an error for truncated data.
             ret = TRUNCATED_FILE;
         }
         if (logFileOpened && fp_History)
@@ -4314,7 +4334,8 @@ OPENSEA_OPERATIONS_API eReturnValues print_Supported_SCSI_Error_History_Buffer_I
             printf(" Version = %" PRIu8 "\n", version);
             print_str("    Buffer ID    :    Data Format    :    Size (Bytes)\n");
             // go through the directory in a loop
-            for (uint32_t iter = UINT32_C(32); iter < (directoryLength + UINT32_C(32)) && iter < errorHistorySize;
+            for (uint32_t iter = UINT32_C(32); (iter + 8) <= (directoryLength + UINT32_C(32)) &&
+                 (iter + 8) <= errorHistorySize;
                  iter += UINT32_C(8))
             {
 #define DATA_FORMAT_STRING_LENGTH 17
@@ -4328,16 +4349,16 @@ OPENSEA_OPERATIONS_API eReturnValues print_Supported_SCSI_Error_History_Buffer_I
                 switch (bufferFormat)
                 {
                 case 0: // vendor specific data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Vendor Specific");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Vendor Specific");
                     break;
                 case 1: // current internal status parameter data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Current ISL");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Current ISL");
                     break;
                 case 2: // saved internal status parameter data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Saved ISL");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Saved ISL");
                     break;
                 default: // unknown or reserved
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Reserved");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Reserved");
                     break;
                 }
                 if (error != 0)

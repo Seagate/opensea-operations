@@ -699,7 +699,10 @@ extern "C"
     //!   filePath - string with path to output the file to. Can be M_NULLPTR for current directory.
     //!
     //  Exit:
-    //!   \return SUCCESS = good, !SUCCESS something went wrong see error codes
+    //!   \return SUCCESS = good, TRUNCATED_FILE if READ BUFFER(10) cannot reach the rest of the history
+    //!   (partial data is retained), TRANSFER_SIZE_UNAVAILABLE if the history or transfer size is zero,
+    //!   MEMORY_FAILURE if allocation fails, INSECURE_PATH or FILE_OPEN_ERROR if the output file cannot be opened,
+    //!   otherwise an error code.
     //
     //-----------------------------------------------------------------------------
     M_PARAM_RO(1)
