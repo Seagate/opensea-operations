@@ -158,7 +158,10 @@ extern "C"
     //!   \param[in]  myBuf - buffer to return data in if toBuffer is true
     //!   \param[in]  bufSize - size of the buffer to get data filled into it
     //!   \param[in] filePath = pointer to the path where this log should be generated. Use M_NULLPTR for current
-    //!   working directory. \param[in] featureRegister - this is the feature register for the command. default to zero
+    //!   working directory.
+    //!   \param[in] transferSizeBytes - transfer size in bytes, or zero to select it automatically. Must be a multiple
+    //!   of 512; values above the 16-bit ATA page count limit are clamped.
+    //!   \param[in] featureRegister - this is the feature register for the command. default to zero
     //!   for most commands.
     //!
     //  Exit:
@@ -330,6 +333,10 @@ extern "C"
     //!   This MUST be non-M_NULLPTR when saveToFile = false \param dataSize - size of the buffer that ptrData points
     //!   to. This should be at least 256K for the small data set. \param [in] filePath = pointer to the path where this
     //!   log should be generated. Use M_NULLPTR for current working directory.
+    //!   \param transferSizeBytes - 0 selects the discovered limit rounded down to a 512-byte multiple,
+    //!   or 512 bytes if the limit is smaller. An explicit ATA size must be a multiple of 512 bytes;
+    //!   explicit SCSI and NVMe sizes are rounded up to a 512-byte multiple. Sizes that cannot
+    //!   be rounded up without overflowing are rejected with BAD_PARAMETER.
     //!
     //  Exit:
     //!   \return VOID
@@ -695,7 +702,10 @@ extern "C"
     //!   filePath - string with path to output the file to. Can be M_NULLPTR for current directory.
     //!
     //  Exit:
-    //!   \return SUCCESS = good, !SUCCESS something went wrong see error codes
+    //!   \return SUCCESS = good, TRUNCATED_FILE if READ BUFFER(10) cannot reach the rest of the history
+    //!   (partial data is retained), TRANSFER_SIZE_UNAVAILABLE if the history or transfer size is zero,
+    //!   MEMORY_FAILURE if allocation fails, INSECURE_PATH or FILE_OPEN_ERROR if the output file cannot be opened,
+    //!   otherwise an error code.
     //
     //-----------------------------------------------------------------------------
     M_PARAM_RO(1)
@@ -721,6 +731,8 @@ extern "C"
                                                                 uint32_t                 transferSizeBytes,
                                                                 char* M_NULLABLE         fileNameUsed);
 
+    //! \param[in] transferSizeBytes Transfer size in bytes, or zero to select it automatically. Must be a multiple
+    //! of 512; values above the 16-bit ATA page count limit are clamped.
     M_PARAM_RO(1)
     M_NULL_TERM_STRING(2)
     M_PARAM_RO(2)

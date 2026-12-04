@@ -160,8 +160,12 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log_Size(const tDevice* M_NONNULL d
         else if (is_SMART_Enabled(device) && is_SMART_Error_Logging_Supported(device))
         {
             // The directory log is marked as optional and is supposed to return aborted IF the drive does not support
-            // multi-sector logs. Only do this for summary error, comprehensive error, self-test log, and selective
+            // multi-sector logs. Only do this for summary error, self-test log, and selective
             // self-test log
+            // Note: Comprehensive SMART error log removed from here. Spec says drive may support between 2 and 51 sectors/blocks
+            // of data for that log. That automatically defeats the purpose of this check where only logs 512B are supported.
+            // For a drive supporting a 2 sector version, this will be handled by the drive supporting the read of the log
+            // directory!
             switch (logAddress)
             {
             case ATA_LOG_SUMMARY_SMART_ERROR_LOG:
@@ -177,20 +181,6 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log_Size(const tDevice* M_NONNULL d
                 if (is_Self_Test_Supported(device) && is_Selective_Self_Test_Supported(device))
                 {
                     *logFileSize = UINT32_C(512);
-                }
-                break;
-            case ATA_LOG_COMPREHENSIVE_SMART_ERROR_LOG:
-                // first appears in ATA/ATAPI-6
-                // If the drive does not report at least this version, do not return a size for it as it will not be
-                // supported
-                if (is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word080)) &&
-                    (le16_to_host(device->drive_info.IdentifyData.ata.Word080) & 0xFFC0))
-                {
-                    *logFileSize = UINT32_C(512);
-                }
-                else
-                {
-                    *logFileSize = UINT32_C(0);
                 }
                 break;
             default:
@@ -509,7 +499,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Mode_Page_Size(const tDevice* M_NO
     if (retriedMP6 && ret == SUCCESS && device->drive_info.passThroughHacks.scsiHacks.mp6sp0Success > 0 &&
         !is_Empty(modeBuffer, modeLength))
     {
-        M_CONST_CAST(tDevice*, device)->drive_info.passThroughHacks.scsiHacks.useMode6BForSubpageZero = true;
+        set_Hack_SCSI_Mode6B_For_Subpage_Zero(M_CONST_CAST(tDevice*, device), true, PH_BY_PROBE);
     }
     safe_free_aligned(&modeBuffer);
     return ret;
@@ -883,7 +873,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Mode_Page(const tDevice* M_NONNULL
     if (device->drive_info.passThroughHacks.scsiHacks.mp6sp0Success > 0 && retriedMP6 && ret == SUCCESS &&
         !is_Empty(modeBuffer, modeLength))
     {
-        M_CONST_CAST(tDevice*, device)->drive_info.passThroughHacks.scsiHacks.useMode6BForSubpageZero = true;
+        set_Hack_SCSI_Mode6B_For_Subpage_Zero(M_CONST_CAST(tDevice*, device), true, PH_BY_PROBE);
     }
     safe_free_aligned(&modeBuffer);
     return ret;
@@ -1276,12 +1266,12 @@ OPENSEA_OPERATIONS_API bool is_SCSI_Read_Buffer_16_Supported(const tDevice* M_NO
         eSCSICmdSupport readBuf16Support   = is_SCSI_Operation_Code_Supported(device, &readBuf16SupReq);
         if (readBuf16Support == SCSI_CMD_SUPPORT_SUPPORTED_TO_SCSI_STANDARD)
         {
-            supported                                                                               = true;
-            M_CONST_CAST(tDevice*, device)->drive_info.passThroughHacks.scsiHacks.readBufferCmdSize = INT8_C(16);
+            supported = true;
+            set_Hack_SCSI_Read_Buffer_Cmd_Size(M_CONST_CAST(tDevice*, device), INT8_C(16), PH_BY_PROBE);
         }
         else
         {
-            M_CONST_CAST(tDevice*, device)->drive_info.passThroughHacks.scsiHacks.readBufferCmdSize = INT8_C(10);
+            set_Hack_SCSI_Read_Buffer_Cmd_Size(M_CONST_CAST(tDevice*, device), INT8_C(10), PH_BY_PROBE);
         }
     }
     else if (device->drive_info.passThroughHacks.scsiHacks.readBufferCmdSize == INT8_C(16))
@@ -1344,7 +1334,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History_Size(const tDevice* 
         uint16_t directoryLength = M_BytesTo2ByteValue(errorHistoryDirectory[30], errorHistoryDirectory[31]);
 #define SCSI_ERROR_HISTORY_DIRECTORY_DESC_START 32
         for (uint32_t directoryIter = SCSI_ERROR_HISTORY_DIRECTORY_DESC_START;
-             directoryIter < C_CAST(uint32_t, directoryLength + SCSI_ERROR_HISTORY_DIRECTORY_DESC_START);
+             (directoryIter + 8) <= C_CAST(uint32_t, directoryLength + SCSI_ERROR_HISTORY_DIRECTORY_DESC_START) &&
+             (directoryIter + 8) <= SCSI_ERROR_HISTORY_DIRECTORY_LEN;
              directoryIter += 8)
         {
             if (errorHistoryDirectory[directoryIter + 0] == bufferID)
@@ -1399,8 +1390,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
             return BAD_PARAMETER;
         }
 
-        uint32_t increment =
-            UINT32_C(65536); // pulling in 64K chunks...this should be ok, but we may need to change this later!
+        uint32_t increment = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_DEFAULT);
         if (transferSizeBytes != 0)
         {
             increment = transferSizeBytes; // use the user selected size (if it's non-zero)
@@ -1408,6 +1398,19 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
         if (increment > historyLen)
         {
             increment = historyLen;
+        }
+        if (!useReadBuffer16 && increment > UINT32_C(0xFFFFFF))
+        {
+            // TODO: This cap may violate the device's READ BUFFER offset boundary for the transfer and next offset.
+            increment = UINT32_C(0xFFFFFF);
+        }
+        if (increment == 0)
+        {
+            if (device->deviceVerbosity > VERBOSITY_QUIET)
+            {
+                print_str("Error: SCSI error history has no usable transfer size.\n");
+            }
+            return TRANSFER_SIZE_UNAVAILABLE;
         }
         historyBuffer = M_REINTERPRET_CAST(
             uint8_t*, safe_calloc_aligned(increment, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
@@ -1427,7 +1430,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
         {
             maxOffset = UINT64_MAX;
         }
-        for (uint64_t offset = UINT64_C(0); offset < historyLen && offset <= maxOffset; offset += increment)
+        uint64_t offset = UINT64_C(0);
+        for (; offset < historyLen && offset <= maxOffset; offset += increment)
         {
             bool dataRetrieved = false;
             if ((offset + increment) > historyLen)
@@ -1438,7 +1442,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
             }
             if (useReadBuffer16)
             {
-                if (SUCCESS == scsi_Read_Buffer_16(device, 0x1C, 0, bufferID, offset, increment, historyBuffer))
+                if (SUCCESS == scsi_Read_Buffer_16(device, SCSI_RB_ERROR_HISTORY, 0, bufferID, offset, increment, historyBuffer))
                 {
                     dataRetrieved = true;
                 }
@@ -1446,7 +1450,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
             else
             {
                 if (SUCCESS ==
-                    scsi_Read_Buffer(device, 0x1C, bufferID, C_CAST(uint32_t, offset), increment, historyBuffer))
+                    scsi_Read_Buffer(device, SCSI_RB_ERROR_HISTORY, bufferID, C_CAST(uint32_t, offset), increment, historyBuffer))
                 {
                     dataRetrieved = true;
                 }
@@ -1467,9 +1471,11 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                 {
                     if (!logFileOpened)
                     {
-                        if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_History,
-                                                                              NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
-                                                                              logName, fileExtension))
+                        const eReturnValues openRet =
+                            create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_History,
+                                                                   NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
+                                                                   logName, fileExtension);
+                        if (openRet == SUCCESS && fp_History != M_NULLPTR)
                         {
                             logFileOpened = true;
                             if (fileNameUsed != M_NULLPTR)
@@ -1486,9 +1492,13 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                         }
                         else
                         {
-                            if (fp_History->error == SEC_FILE_INSECURE_PATH)
+                            if (openRet == INSECURE_PATH)
                             {
                                 ret = INSECURE_PATH;
+                            }
+                            else if (openRet == MEMORY_FAILURE)
+                            {
+                                ret = MEMORY_FAILURE;
                             }
                             else
                             {
@@ -1496,6 +1506,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                             }
                             safe_free_aligned(&historyBuffer);
                             free_Secure_File_Info(&fp_History);
+                            break;
                         }
                     }
                     if (logFileOpened)
@@ -1527,10 +1538,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Error_History(const tDevice* M_NON
                 break;
             }
         }
-        if (historyLen > maxOffset)
+        if (ret == SUCCESS && offset < historyLen)
         {
-            // size of error history is greater than the maximum possible offset for the read buffer command, then need
-            // to return an error for truncated data.
             ret = TRUNCATED_FILE;
         }
         if (logFileOpened && fp_History)
@@ -1849,29 +1858,35 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
 
         if (GPL)
         {
-            // read each log 1 page at a time since some can get to be so large some controllers won't let you pull it.
-            uint16_t pagesToReadAtATime = UINT16_C(1);
-            uint16_t numberOfLogPages   = C_CAST(uint16_t, logSize / LEGACY_DRIVE_SEC_SIZE);
-            uint16_t pagesToReadNow     = UINT16_C(1);
-            uint16_t currentPage        = UINT16_C(0);
-            if (get_Device_InterfaceType(device) != USB_INTERFACE &&
-                get_Device_InterfaceType(device) != IEEE_1394_INTERFACE)
+            // read each log in chunks since some logs can get to be so large some controllers won't let you pull it all at once.
+            uint32_t logXferSizeBytes = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
+            // discovery can report 0 or below the minimum log page size; fall back to a single page
+            // transfer so the pull still works rather than aborting
+            if (logXferSizeBytes < ATA_LOG_PAGE_LEN_BYTES)
             {
-                pagesToReadAtATime = 32;
-            }
-            else
-            {
-                // USB and IEEE 1394 should only ever be read 1 page at a time since these interfaces use cheap bridge
-                // chips that typically don't allow larger transfers.
-                pagesToReadAtATime = 1;
+                logXferSizeBytes = ATA_LOG_PAGE_LEN_BYTES;
             }
             if (transferSizeBytes > UINT32_C(0))
             {
-                // caller is telling us how much to read at a time...so let them.
-                pagesToReadAtATime = C_CAST(uint16_t, (transferSizeBytes / LEGACY_DRIVE_SEC_SIZE));
+                logXferSizeBytes = transferSizeBytes;
+            }
+            uint16_t pagesToReadAtATime =
+                C_CAST(uint16_t, M_Min(logXferSizeBytes / ATA_LOG_PAGE_LEN_BYTES, UINT16_MAX));
+            uint16_t numberOfLogPages = C_CAST(uint16_t, logSize / ATA_LOG_PAGE_LEN_BYTES);
+            uint16_t pagesToReadNow   = UINT16_C(1);
+            uint16_t currentPage      = UINT16_C(0);
+            if (pagesToReadAtATime == 0)
+            {
+                if (VERBOSITY_QUIET < device->deviceVerbosity)
+                {
+                    print_str("The requested transfer size is below the 512B minimum log page size!\n");
+                }
+                safe_free_aligned(&logBuffer);
+                return BAD_PARAMETER;
             }
             logFromGPL = true;
-            for (currentPage = UINT16_C(0); currentPage < numberOfLogPages; currentPage += pagesToReadAtATime)
+            // Advance by the actual chunk, which is capped at the remaining pages.
+            for (currentPage = UINT16_C(0); currentPage < numberOfLogPages; currentPage += pagesToReadNow)
             {
                 ret            = SUCCESS; // assume success
                 pagesToReadNow = C_CAST(uint16_t, M_Min(numberOfLogPages - currentPage, pagesToReadAtATime));
@@ -2450,6 +2465,11 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_VPD(const tDevice* M_NONNULL devic
     return ret;
 }
 
+static uint32_t telemetry_Default_Transfer_Size(uint32_t discoveredSize)
+{
+    return M_Max(ATA_LOG_PAGE_LEN_BYTES, uint32_round_down_power2(discoveredSize, ATA_LOG_PAGE_LEN_BYTES));
+}
+
 M_PARAM_RO(1)
 M_NONNULL_IF_NONZERO_PARAM(5, 6)
 M_PARAM_WO_SIZE(5, 6)
@@ -2529,8 +2549,8 @@ static eReturnValues ata_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 uint16_t reportedLargeSize  = UINT16_C(0);
                 uint16_t islPullingSize     = UINT16_C(0);
                 uint16_t pageNumber         = UINT16_C(0); // keep track of the current page we are reading/saving
-                uint32_t pullChunkSize =
-                    UINT32_C(8) * LEGACY_DRIVE_SEC_SIZE; // pull the remainder of the log in 4k chunks
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
@@ -2763,11 +2783,15 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
 {
     eReturnValues   ret          = SUCCESS;
     secureFileInfo* isl          = M_NULLPTR;
-    uint8_t         islLogToPull = UINT8_C(0xFF);
-    if (transferSizeBytes % LEGACY_DRIVE_SEC_SIZE)
+    uint8_t islLogToPull = UINT8_C(0xFF);
+    // Round up so an off-by-a-bit size never fails. LEGACY_DRIVE_SEC_SIZE must stay a power of two.
+    if (transferSizeBytes)
     {
-        // NOTE: We may be able to pull this in any size, but for now and for compatibility only allow 512B sizes.
-        return BAD_PARAMETER;
+        if (transferSizeBytes > UINT32_MAX - (LEGACY_DRIVE_SEC_SIZE - 1))
+        {
+            return BAD_PARAMETER;
+        }
+        transferSizeBytes = unsigned_int_round_up_power2(transferSizeBytes, LEGACY_DRIVE_SEC_SIZE);
     }
     uint8_t* dataBuffer = M_REINTERPRET_CAST(
         uint8_t*, safe_calloc_aligned(LEGACY_DRIVE_SEC_SIZE, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
@@ -2846,8 +2870,8 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
             if (SUCCESS == scsi_Read_Buffer(device, SCSI_RB_ERROR_HISTORY, islLogToPull, pageNumber,
                                             LEGACY_DRIVE_SEC_SIZE, dataBuffer))
             {
-                uint32_t pullChunkSize =
-                    UINT32_C(8) * LEGACY_DRIVE_SEC_SIZE; // pull the remainder of the log in 4k chunks
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_DEFAULT));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
@@ -3110,9 +3134,14 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
 {
     eReturnValues   ret = SUCCESS;
     secureFileInfo* isl = M_NULLPTR;
-    if (transferSizeBytes % LEGACY_DRIVE_SEC_SIZE)
+    // Round up so an off-by-a-bit size never fails. LEGACY_DRIVE_SEC_SIZE must stay a power of two.
+    if (transferSizeBytes)
     {
-        return BAD_PARAMETER;
+        if (transferSizeBytes > UINT32_MAX - (LEGACY_DRIVE_SEC_SIZE - 1))
+        {
+            return BAD_PARAMETER;
+        }
+        transferSizeBytes = unsigned_int_round_up_power2(transferSizeBytes, LEGACY_DRIVE_SEC_SIZE);
     }
     uint8_t* dataBuffer = M_REINTERPRET_CAST(
         uint8_t*, safe_calloc_aligned(LEGACY_DRIVE_SEC_SIZE, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
@@ -3181,8 +3210,8 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 uint32_t reportedXLargeSize = UINT32_C(0);
                 uint32_t islPullingSize     = UINT32_C(0);
                 uint32_t pageNumber         = UINT32_C(0); // keep track of the offset we are reading/saving
-                uint32_t pullChunkSize =
-                    UINT32_C(8) * LEGACY_DRIVE_SEC_SIZE; // pull the remainder of the log in 4k chunks
+                uint32_t pullChunkSize = telemetry_Default_Transfer_Size(
+                    get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE));
                 if (transferSizeBytes > UINT32_C(0))
                 {
                     pullChunkSize = transferSizeBytes;
@@ -4305,7 +4334,8 @@ OPENSEA_OPERATIONS_API eReturnValues print_Supported_SCSI_Error_History_Buffer_I
             printf(" Version = %" PRIu8 "\n", version);
             print_str("    Buffer ID    :    Data Format    :    Size (Bytes)\n");
             // go through the directory in a loop
-            for (uint32_t iter = UINT32_C(32); iter < (directoryLength + UINT32_C(32)) && iter < errorHistorySize;
+            for (uint32_t iter = UINT32_C(32); (iter + 8) <= (directoryLength + UINT32_C(32)) &&
+                 (iter + 8) <= errorHistorySize;
                  iter += UINT32_C(8))
             {
 #define DATA_FORMAT_STRING_LENGTH 17
@@ -4319,16 +4349,16 @@ OPENSEA_OPERATIONS_API eReturnValues print_Supported_SCSI_Error_History_Buffer_I
                 switch (bufferFormat)
                 {
                 case 0: // vendor specific data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Vendor Specific");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Vendor Specific");
                     break;
                 case 1: // current internal status parameter data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Current ISL");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Current ISL");
                     break;
                 case 2: // saved internal status parameter data
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Saved ISL");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Saved ISL");
                     break;
                 default: // unknown or reserved
-                    error = safe_strcpy(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Reserved");
+                    error = safe_strcpy_no_overlap(dataFormatString, DATA_FORMAT_STRING_LENGTH, "Reserved");
                     break;
                 }
                 if (error != 0)
@@ -4594,12 +4624,13 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
     bool            fileOpened         = false;
     secureFileInfo* fp_log             = M_NULLPTR;
     eReturnValues   ret                = UNKNOWN;
-    uint16_t        pagesToReadAtATime = UINT16_C(1);
+    uint32_t        logXferSizeBytes   = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
+    uint16_t        pagesToReadAtATime = UINT16_C(0);
     uint16_t        pagesToReadNow     = UINT16_C(1);
     uint16_t        currentPage        = UINT16_C(0);
     uint16_t        numberOfLogPages   = C_CAST(uint16_t, FARM_SUBLOGPAGE_LEN / LEGACY_DRIVE_SEC_SIZE);
     uint8_t*        logBuffer =
-        M_REINTERPRET_CAST(uint8_t*, safe_calloc_aligned((SIZE_T_C(32) * LEGACY_DRIVE_SEC_SIZE), sizeof(uint8_t),
+        M_REINTERPRET_CAST(uint8_t*, safe_calloc_aligned((TOTAL_CONSTITUENT_PAGES * LEGACY_DRIVE_SEC_SIZE), sizeof(uint8_t),
                                                          get_Device_IO_Minimum_Alignment(device)));
     DECLARE_ZERO_INIT_ARRAY(char, logType, OPENSEA_PATH_MAX);
 
@@ -4620,30 +4651,31 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                 safe_free_aligned(&logBuffer);
                 return MEMORY_FAILURE;
             }
-            if (get_Device_InterfaceType(device) != USB_INTERFACE &&
-                get_Device_InterfaceType(device) != IEEE_1394_INTERFACE)
+            if (logXferSizeBytes < ATA_LOG_PAGE_LEN_BYTES)
             {
-                pagesToReadAtATime = 32;
+                logXferSizeBytes = ATA_LOG_PAGE_LEN_BYTES;
             }
-            else
-            {
-                // USB and IEEE 1394 should only ever be read 1 page at a time since these interfaces use cheap bridge
-                // chips that typically don't allow larger transfers.
-                pagesToReadAtATime = 1;
-            }
-
             if (transferSizeBytes > UINT32_C(0))
             {
-                if (transferSizeBytes % LEGACY_DRIVE_SEC_SIZE)
+                if (transferSizeBytes % ATA_LOG_PAGE_LEN_BYTES)
                 {
                     safe_free_aligned(&logBuffer);
                     return BAD_PARAMETER;
                 }
-                // caller is telling us how much to read at a time
-                pagesToReadAtATime = C_CAST(uint16_t, (transferSizeBytes / LEGACY_DRIVE_SEC_SIZE));
+                logXferSizeBytes = transferSizeBytes;
+            }
+            pagesToReadAtATime = C_CAST(uint16_t, M_Min(logXferSizeBytes / ATA_LOG_PAGE_LEN_BYTES, UINT16_MAX));
+            if (pagesToReadAtATime == 0)
+            {
+                if (VERBOSITY_QUIET < device->deviceVerbosity)
+                {
+                    print_str("The requested transfer size is below the 512B minimum log page size!\n");
+                }
+                safe_free_aligned(&logBuffer);
+                return BAD_PARAMETER;
             }
 
-            for (currentPage = 0; currentPage < numberOfLogPages; currentPage += pagesToReadAtATime)
+            for (currentPage = 0; currentPage < numberOfLogPages; currentPage += pagesToReadNow)
             {
                 pagesToReadNow = C_CAST(uint16_t, M_Min(numberOfLogPages - currentPage, pagesToReadAtATime));
                 if (SUCCESS ==
@@ -4679,7 +4711,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                         // write the page to a file
                         if (SEC_FILE_SUCCESS !=
                             secure_Write_File(fp_log, &logBuffer[uint16_to_sizet(currentPage) * LEGACY_DRIVE_SEC_SIZE],
-                                              (SIZE_T_C(32) * LEGACY_DRIVE_SEC_SIZE), sizeof(uint8_t),
+                                              (TOTAL_CONSTITUENT_PAGES * LEGACY_DRIVE_SEC_SIZE), sizeof(uint8_t),
                                               (uint16_to_sizet(pagesToReadNow) * LEGACY_DRIVE_SEC_SIZE), M_NULLPTR))
                         {
                             if (VERBOSITY_QUIET < device->deviceVerbosity)
