@@ -1866,15 +1866,15 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
             {
                 logXferSizeBytes = ATA_LOG_PAGE_LEN_BYTES;
             }
-            uint16_t pagesToReadAtATime = C_CAST(uint16_t, logXferSizeBytes / ATA_LOG_PAGE_LEN_BYTES);
-            uint16_t numberOfLogPages   = C_CAST(uint16_t, logSize / ATA_LOG_PAGE_LEN_BYTES);
-            uint16_t pagesToReadNow     = UINT16_C(1);
-            uint16_t currentPage        = UINT16_C(0);
             if (transferSizeBytes > UINT32_C(0))
             {
-                // caller is telling us how much to read at a time...so let them.
-                pagesToReadAtATime = C_CAST(uint16_t, (transferSizeBytes / ATA_LOG_PAGE_LEN_BYTES));
+                logXferSizeBytes = transferSizeBytes;
             }
+            uint16_t pagesToReadAtATime =
+                C_CAST(uint16_t, M_Min(logXferSizeBytes / ATA_LOG_PAGE_LEN_BYTES, UINT16_MAX));
+            uint16_t numberOfLogPages = C_CAST(uint16_t, logSize / ATA_LOG_PAGE_LEN_BYTES);
+            uint16_t pagesToReadNow   = UINT16_C(1);
+            uint16_t currentPage      = UINT16_C(0);
             if (pagesToReadAtATime == 0)
             {
                 if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -4624,7 +4624,8 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
     bool            fileOpened         = false;
     secureFileInfo* fp_log             = M_NULLPTR;
     eReturnValues   ret                = UNKNOWN;
-    uint16_t        pagesToReadAtATime = M_STATIC_CAST(uint16_t, get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE) / ATA_LOG_PAGE_LEN_BYTES);
+    uint32_t        logXferSizeBytes   = get_Transfer_Size_For_Device(device, COMMAND_XFER_SIZE_TYPE_NATIVE);
+    uint16_t        pagesToReadAtATime = UINT16_C(0);
     uint16_t        pagesToReadNow     = UINT16_C(1);
     uint16_t        currentPage        = UINT16_C(0);
     uint16_t        numberOfLogPages   = C_CAST(uint16_t, FARM_SUBLOGPAGE_LEN / LEGACY_DRIVE_SEC_SIZE);
@@ -4650,12 +4651,9 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                 safe_free_aligned(&logBuffer);
                 return MEMORY_FAILURE;
             }
-            // pagesToReadAtATime was derived from discovery above; if discovery did not yield a usable
-            // chunk, fall back to one page per transfer so the pull still works. An explicit override
-            // is independent of discovery and is validated by the checks below.
-            if (transferSizeBytes == UINT32_C(0) && pagesToReadAtATime == UINT16_C(0))
+            if (logXferSizeBytes < ATA_LOG_PAGE_LEN_BYTES)
             {
-                pagesToReadAtATime = UINT16_C(1);
+                logXferSizeBytes = ATA_LOG_PAGE_LEN_BYTES;
             }
             if (transferSizeBytes > UINT32_C(0))
             {
@@ -4664,9 +4662,9 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                     safe_free_aligned(&logBuffer);
                     return BAD_PARAMETER;
                 }
-                // caller is telling us how much to read at a time
-                pagesToReadAtATime = C_CAST(uint16_t, (transferSizeBytes / ATA_LOG_PAGE_LEN_BYTES));
+                logXferSizeBytes = transferSizeBytes;
             }
+            pagesToReadAtATime = C_CAST(uint16_t, M_Min(logXferSizeBytes / ATA_LOG_PAGE_LEN_BYTES, UINT16_MAX));
             if (pagesToReadAtATime == 0)
             {
                 if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -4677,7 +4675,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                 return BAD_PARAMETER;
             }
 
-            for (currentPage = 0; currentPage < numberOfLogPages; currentPage += pagesToReadAtATime)
+            for (currentPage = 0; currentPage < numberOfLogPages; currentPage += pagesToReadNow)
             {
                 pagesToReadNow = C_CAST(uint16_t, M_Min(numberOfLogPages - currentPage, pagesToReadAtATime));
                 if (SUCCESS ==

@@ -158,7 +158,10 @@ extern "C"
     //!   \param[in]  myBuf - buffer to return data in if toBuffer is true
     //!   \param[in]  bufSize - size of the buffer to get data filled into it
     //!   \param[in] filePath = pointer to the path where this log should be generated. Use M_NULLPTR for current
-    //!   working directory. \param[in] featureRegister - this is the feature register for the command. default to zero
+    //!   working directory.
+    //!   \param[in] transferSizeBytes - transfer size in bytes, or zero to select it automatically. Must be a multiple
+    //!   of 512; values above the 16-bit ATA page count limit are clamped.
+    //!   \param[in] featureRegister - this is the feature register for the command. default to zero
     //!   for most commands.
     //!
     //  Exit:
@@ -728,6 +731,8 @@ extern "C"
                                                                 uint32_t                 transferSizeBytes,
                                                                 char* M_NULLABLE         fileNameUsed);
 
+    //! \param[in] transferSizeBytes Transfer size in bytes, or zero to select it automatically. Must be a multiple
+    //! of 512; values above the 16-bit ATA page count limit are clamped.
     M_PARAM_RO(1)
     M_NULL_TERM_STRING(2)
     M_PARAM_RO(2)
