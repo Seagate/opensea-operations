@@ -600,9 +600,6 @@ M_STATIC_ASSERT(FARM_MAX_HEADS < UINT8_MAX, farm_max_heads_exceeds_uint8_t_limit
     M_PARAM_RO(1)
     OPENSEA_OPERATIONS_API void print_FARM_Data(farmLogData* M_NONNULL farmdata);
 
-    static void parse_Farm_Log(const uint64_t *ptrData, const uint8_t offset, uint64_t *ptrDest, const uint8_t paramlength);
-
-
 #if defined(__cplusplus)
 }
 #endif
