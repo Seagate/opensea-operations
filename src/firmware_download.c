@@ -343,9 +343,9 @@ static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL
                                                         fwdlSCSICommandModes* M_NULLABLE scsiModes);
 
 static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL device,
-                                                     uint32_t currentUpdateLen,
+                                                     const uint32_t currentUpdateLen,
                                                      const fwdlSupportedModes fwdlSupport,
-                                                     uint32_t microcodelength);
+                                                     const uint32_t microcodelength);
 
 static eSCSICmdSupport fwdl_SCSI_Write_Buffer_Mode_Support(const tDevice* M_NONNULL device,
                                                             uint8_t opcode, eWriteBufferMode mode,
@@ -1546,7 +1546,8 @@ static bool fwdl_Import_To_Current(const tDevice* M_NONNULL         device,
                                     size_t                      legacySize)
 {
     if (legacySize >= sizeof(fwdlSupportedModesV3) &&
-        C_CAST(const fwdlSupportedModesV3*, legacy)->version == FWDL_MODES_SUPPORTED_VERSION_V3)
+        C_CAST(const fwdlSupportedModesV3*, legacy)->version == FWDL_MODES_SUPPORTED_VERSION_V3 &&
+        C_CAST(const fwdlSupportedModesV3*, legacy)->size >= sizeof(fwdlSupportedModesV3))
     {
         M_INITIALIZE_STRUCTURE(out, sizeof(*out));
         M_IGNORE_SAFE_ERRNO_CALL(
@@ -1561,7 +1562,8 @@ static bool fwdl_Import_To_Current(const tDevice* M_NONNULL         device,
     // newer versions must use the current API instead of relying on forward compatibility.
     if (legacySize != sizeof(supportedDLModesV1) ||
         legacyModes->version < SUPPORTED_FWDL_MODES_VERSION_V1 ||
-        legacyModes->version > SUPPORTED_FWDL_MODES_VERSION_V2)
+        legacyModes->version > SUPPORTED_FWDL_MODES_VERSION_V2 ||
+        legacyModes->size < sizeof(supportedDLModesV1))
     {
         return false;
     }
@@ -3575,7 +3577,9 @@ OPENSEA_OPERATIONS_API uint32_t get_fwdl_segment_size_for_microcode(const tDevic
     // the frozen version 2 layout is translated into the current layout, then the normal
     // sizing code runs against it
     fwdlSupportedModes current;
-    if (!fwdl_Import_To_Current(device, &current, &fwdlSupport, fwdlSupport.size))
+    if (fwdlSupport.version < SUPPORTED_FWDL_MODES_VERSION_V1 ||
+        fwdlSupport.version > SUPPORTED_FWDL_MODES_VERSION_V2 ||
+        !fwdl_Import_To_Current(device, &current, &fwdlSupport, sizeof(supportedDLModes)))
     {
         return 0;
     }
@@ -3631,7 +3635,9 @@ OPENSEA_OPERATIONS_API uint16_t get_fwdl_segment_size(const tDevice* M_NONNULL d
 {
     // the frozen version 2 layout is translated into the current layout first
     fwdlSupportedModes current;
-    if (!fwdl_Import_To_Current(device, &current, &fwdlSupport, fwdlSupport.size))
+    if (fwdlSupport.version < SUPPORTED_FWDL_MODES_VERSION_V1 ||
+        fwdlSupport.version > SUPPORTED_FWDL_MODES_VERSION_V2 ||
+        !fwdl_Import_To_Current(device, &current, &fwdlSupport, sizeof(supportedDLModes)))
     {
         return 0;
     }

@@ -252,8 +252,9 @@ extern "C"
     //! \details This layout is FROZEN for ABI compatibility: the legacy by-value segment size
     //! selectors take this exact layout so that already-compiled callers keep a compatible
     //! argument size even though the current structure has grown.
-    //! Legacy APIs accept only this exact size and versions 1 or 2. Larger sizes or newer
-    //! versions require the current \a fwdlSupportedModes layout and _V2 APIs.
+    //! The legacy by-value selectors accept versions 1 or 2 with a reported size at least
+    //! sizeof(supportedDLModes), but only access this frozen layout. The legacy pointer-based
+    //! APIs require the exact size for versions 1 and 2. Use the _V2 APIs for newer layouts.
     //! \deprecated Do not use. New code should use the current \a fwdlSupportedModes (
     //! FWDL_MODES_SUPPORTED_VERSION) structure with the pointer-based _V2 selectors.
     //! \note No compiler deprecation attribute here: MSVC C does not support one on types.
