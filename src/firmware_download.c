@@ -342,6 +342,11 @@ static eReturnValues fwdl_Discover_Supported_FWDL_Modes(const tDevice* M_NONNULL
                                                         ptrFwdlSupportedModes M_NONNULL supportedModes,
                                                         fwdlSCSICommandModes* M_NULLABLE scsiModes);
 
+static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL device,
+                                                     uint32_t currentUpdateLen,
+                                                     const fwdlSupportedModes fwdlSupport,
+                                                     uint32_t microcodelength);
+
 static eSCSICmdSupport fwdl_SCSI_Write_Buffer_Mode_Support(const tDevice* M_NONNULL device,
                                                             uint8_t opcode, eWriteBufferMode mode,
                                                             const fwdlSCSICommandModes* M_NULLABLE scsiModes)
@@ -584,6 +589,31 @@ static bool fwdl_Retry_As_Segmented(const tDevice* M_NONNULL device,
 // Normal segmented updates use small transfers, so use the ATA limit as the practical image limit
 // for both protocols unless a SCSI device reports a different maximum.
 #define SCSI_DEFAULT_IMAGE_LIMIT_IN_BYTES ATA_DOWNLOAD_LIMIT_IN_BYTES
+
+#if defined(_WIN32) && defined(WINVER) && WINVER >= SEA_WIN32_WINNT_WIN10
+static uint32_t fwdl_Clamp_To_Windows_Firmware_API(const tDevice* M_NONNULL device, eDownloadMode mode,
+                                                    uint32_t segmentSize, uint32_t imageLength,
+                                                    const fwdlSupportedModes support)
+{
+    const eDriveType driveType = get_Device_DriveType(device);
+    if (segmentSize == 0 || !device->os_info.fwdlIOsupport.fwdlIOSupported ||
+        (driveType != NVME_DRIVE && mode != DL_FW_DEFERRED) ||
+        segmentSize <= device->os_info.fwdlIOsupport.maxXferSize)
+    {
+        return segmentSize;
+    }
+
+    const uint32_t apiSize = get_fwdl_segment_size_from_os_limits(device, segmentSize, support, imageLength);
+    if (driveType == SCSI_DRIVE &&
+        (apiSize == 0 || ((imageLength - UINT32_C(1)) / apiSize) * apiSize > SCSI_DOWNLOAD_LIMIT_IN_BYTES ||
+         M_Min(apiSize, imageLength) > SCSI_DOWNLOAD_LIMIT_IN_BYTES ||
+         !fwdl_SCSI_Can_Use_Windows_Firmware_API(device, mode, imageLength, apiSize)))
+    {
+        return segmentSize;
+    }
+    return apiSize;
+}
+#endif
 
 M_PARAM_RO(1)
 M_PARAM_RW(3)
@@ -1002,8 +1032,12 @@ OPENSEA_OPERATIONS_API eReturnValues firmware_Download(const tDevice* M_NONNULL 
             const uint32_t requestedSize =
                 fwdl_opts_is_V4(options) ? options->segmentSizeBytes
                                          : M_STATIC_CAST(uint32_t, options->segmentSize) * LEGACY_DRIVE_SEC_SIZE;
-            const uint32_t segBytes = get_fwdl_segment_size_for_microcode_V2(
+            uint32_t segBytes = get_fwdl_segment_size_for_microcode_V2(
                 device, requestedSize, &fwdlSupport, options->firmwareMemoryLength);
+#if defined(_WIN32) && defined(WINVER) && WINVER >= SEA_WIN32_WINNT_WIN10
+            segBytes = fwdl_Clamp_To_Windows_Firmware_API(device, downloadMode, segBytes,
+                                                         options->firmwareMemoryLength, fwdlSupport);
+#endif
             if (fwdl_opts_is_V4(options))
             {
                 // the byte-valued field reports the actual transfer size used (0 = nothing was selected)
@@ -3245,6 +3279,30 @@ static uint32_t fwdl_Pick_Compliant_Segment_Size(uint32_t cap,
                                                 uint32_t microcodelength,
                                                 const fwdlSupportedModes fwdlSupport);
 
+#if defined(_WIN32)
+static bool fwdl_Least_Common_Multiple(uint32_t first, uint32_t second, uint32_t* M_NONNULL result)
+{
+    if (first == 0 || second == 0)
+    {
+        return false;
+    }
+    uint32_t gcd = first;
+    uint32_t divisor = second;
+    while (divisor != 0)
+    {
+        const uint32_t remainder = gcd % divisor;
+        gcd = divisor;
+        divisor = remainder;
+    }
+    if (first / gcd > UINT32_MAX / second)
+    {
+        return false;
+    }
+    *result = (first / gcd) * second;
+    return true;
+}
+#endif
+
 static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL device,
                                                      const uint32_t           currentUpdateLen,
                                                      const fwdlSupportedModes fwdlSupport,
@@ -3266,18 +3324,15 @@ static uint32_t get_fwdl_segment_size_from_os_limits(const tDevice* M_NONNULL de
         if (alignment != 0 && maxTransfer != 0 && microcodelength % alignment == 0)
         {
             const uint32_t boundary = M_Max(fwdlSupport.driveOffsetBoundaryInBytes, UINT32_C(1));
-            uint32_t gcd = boundary;
-            uint32_t divisor = alignment;
-            while (divisor != 0)
-            {
-                const uint32_t remainder = gcd % divisor;
-                gcd = divisor;
-                divisor = remainder;
-            }
-            if (boundary / gcd <= UINT32_MAX / alignment)
+            const uint32_t commandAlignment = get_Device_DriveType(device) == ATA_DRIVE ? LEGACY_DRIVE_SEC_SIZE
+                                            : get_Device_DriveType(device) == NVME_DRIVE ? UINT32_C(4)
+                                                                                         : UINT32_C(1);
+            uint32_t apiBoundary = 0;
+            if (fwdl_Least_Common_Multiple(boundary, alignment, &apiBoundary) &&
+                fwdl_Least_Common_Multiple(apiBoundary, commandAlignment, &apiBoundary))
             {
                 fwdlSupportedModes apiSupport = fwdlSupport;
-                apiSupport.driveOffsetBoundaryInBytes = (boundary / gcd) * alignment;
+                apiSupport.driveOffsetBoundaryInBytes = apiBoundary;
                 const uint32_t apiSize = fwdl_Pick_Compliant_Segment_Size(
                     M_Min(currentUpdateLen, maxTransfer), microcodelength, apiSupport);
                 if (apiSize != 0)
@@ -3502,7 +3557,7 @@ static uint32_t fwdl_Get_Segment_Size_For_Microcode_ByValue(const tDevice* M_NON
             }
         }
     }
-    return updateLen;
+    return microcodelength == 0 ? updateLen : M_Min(updateLen, microcodelength);
 }
 
 //! \brief Calculates the appropriate transfer size for segmented and deferred download modes.

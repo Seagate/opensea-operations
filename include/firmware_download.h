@@ -125,6 +125,8 @@ extern "C"
     //! The READ BUFFER transport does not report the actual response length; a successful short
     //! response may therefore produce an incorrect reported maximum.
     //! ATA per-command transfers are limited to 65535 512-byte sectors.
+    //! Segment sizes larger than the image are reduced to the image length. When applicable,
+    //! Windows firmware API limits may further reduce the segment size.
     //! In automatic mode, when SCSI mode Dh is selected without reported activation-command support,
     //! all advertised activation events are selected. Firmware may activate on any of those events;
     //! the meaning of a vendor-specific event is device-dependent.
@@ -432,7 +434,8 @@ extern "C"
     //! then it chooses size based on capability and the total length of the file to ensure that
     //! all segments fit the transfer size requirements.
     //! \param[in] device = pointer to the device structure
-    //! \param[in] requestedSize = the requested transfer size in bytes. If non-zero this is the returned value. AKA an override to auto-detection
+    //! \param[in] requestedSize = requested transfer size in bytes, or zero for automatic selection.
+    //! A nonzero request is capped at the image length when known.
     //! \param[in] fwdlSupport = the supported download modes and their constraints
     //! \param[in] microcodelength = the total length of the microcode to be downloaded in bytes
     //! \return the calculated transfer size in bytes. 0 is returned if it is not possible to meet device and OS
@@ -456,11 +459,12 @@ extern "C"
     //! generation of this function (pointer-based, any supported layout) - it is not a
     //! supported-modes structure version.
     //! Automatic selection caps ATA transfers on non-IDE interfaces at 255 512-byte blocks
-    //! unless the always-use-TPSIU passthrough hack is enabled. Explicit overrides are unchanged.
+    //! unless the always-use-TPSIU passthrough hack is enabled. Explicit overrides bypass this cap.
     //! On Windows, automatic selection meets both device and firmware API alignment when possible.
     //! ATA and SCSI may use passthrough if the API limits cannot be met; NVMe returns 0 instead.
     //! \param[in] device = pointer to the device structure
-    //! \param[in] requestedSize = the requested transfer size in bytes. If non-zero this is the returned value. AKA an override to auto-detection
+    //! \param[in] requestedSize = requested transfer size in bytes, or zero for automatic selection.
+    //! A nonzero request is capped at the image length when known.
     //! \param[in] fwdlSupport = pointer to a supported download modes structure with valid info for the device
     //! \param[in] microcodelength = the total length of the microcode to be downloaded in bytes
     //! \return the calculated transfer size in bytes. 0 is returned if it is not possible to meet device and OS
