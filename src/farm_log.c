@@ -2026,6 +2026,14 @@ static farmGenericPage* generic_SATA_Read_FARM_Log(uint8_t* ptrData, uint32_t da
     return farmStruct;
 }
 
+static void parse_Farm_Log(const uint64_t *ptrData, const uint8_t offset, uint64_t *ptrDest, const uint8_t paramlength)
+{
+    if (offset * 8 < paramlength)
+    {
+        *ptrDest = be64_to_host(ptrData[offset]);
+    }
+}
+
 // ptrdata points directly to the parameter code at the beginning of parameter data!
 static void sas_Read_FARM_Header_Param(uint8_t* ptrData, farmHeader* header)
 {
@@ -2920,14 +2928,6 @@ static M_INLINE bool print_Stat_If_Supported_And_Valid_HexUint64(const char* M_N
 static M_INLINE uint8_t get_Farm_Float_Bits(uint64_t floatData)
 {
     return M_Byte6(floatData);
-}
-
-static void parse_Farm_Log(const uint64_t *ptrData, const uint8_t offset, uint64_t *ptrDest, const uint8_t paramlength)
-{
-    if (offset * 8 < paramlength)
-    {
-        *ptrDest = be64_to_host(ptrData[offset]);
-    }
 }
 
 // For Mrheadresistance type output
