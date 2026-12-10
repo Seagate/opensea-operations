@@ -1590,7 +1590,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_Combined_Log(const tDevice* M_NON
         if (SUCCESS !=
             create_And_Open_Secure_Log_File_Dev_EZ(device, &farmCombinedLog, fileNameType, filePath, "FARMC", "frmc"))
         {
-            if (farmCombinedLog->error == SEC_FILE_INSECURE_PATH)
+            if (farmCombinedLog != M_NULLPTR && farmCombinedLog->error == SEC_FILE_INSECURE_PATH)
             {
                 returnValue = INSECURE_PATH;
             }
@@ -1602,6 +1602,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_Combined_Log(const tDevice* M_NON
                 }
                 returnValue = FILE_OPEN_ERROR;
             }
+            free_Secure_File_Info(&farmCombinedLog);
             break;
         }
 

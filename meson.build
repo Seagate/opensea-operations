@@ -527,3 +527,19 @@ opensea_operations_dep = declare_dependency(
     dependencies: ssp_support_dep,
     include_directories: incdir,
 )
+
+if host_machine.system() == 'linux' and defaultlib == 'static' and c.has_link_argument('-Wl,--wrap=malloc')
+    log_open_errors_test = executable(
+        'log-open-errors-test',
+        'Test/log_open_errors_test.c',
+        dependencies: [opensea_operations_dep, opensea_transport_dep, opensea_common_dep],
+        link_args: [
+            '-Wl,--wrap=create_And_Open_Secure_Log_File',
+            '-Wl,--wrap=send_ATA_Read_Log_Ext_Cmd',
+            '-Wl,--wrap=ata_SMART_Read_Log',
+            '-Wl,--wrap=scsi_Log_Sense_Cmd',
+        ],
+        build_by_default: false,
+    )
+    test('log-open-errors', log_open_errors_test)
+endif

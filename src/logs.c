@@ -621,7 +621,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Mode_Page(const tDevice* M_NONNULL
                 }
                 else
                 {
-                    if (fpmp->error == SEC_FILE_INSECURE_PATH)
+                    if (fpmp != M_NULLPTR && fpmp->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -799,7 +799,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Mode_Page(const tDevice* M_NONNULL
                 }
                 else
                 {
-                    if (fpmp->error == SEC_FILE_INSECURE_PATH)
+                    if (fpmp != M_NULLPTR && fpmp->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -1990,7 +1990,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                         }
                         else
                         {
-                            if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                            if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                             {
                                 ret = INSECURE_PATH;
                             }
@@ -2000,7 +2000,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                             }
                             safe_free_aligned(&logBuffer);
                             free_Secure_File_Info(&fp_log);
-                            return FILE_OPEN_ERROR;
+                            return ret;
                         }
                     }
                     if (fileOpened)
@@ -2073,7 +2073,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                     }
                     else
                     {
-                        if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                        if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                         {
                             ret = INSECURE_PATH;
                         }
@@ -2083,7 +2083,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                         }
                         safe_free_aligned(&logBuffer);
                         free_Secure_File_Info(&fp_log);
-                        return FILE_OPEN_ERROR;
+                        return ret;
                     }
                 }
                 if (fileOpened)
@@ -2302,7 +2302,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Log(const tDevice* M_NONNULL devic
                 }
                 else
                 {
-                    if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                    if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -2391,7 +2391,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_VPD(const tDevice* M_NONNULL devic
                 }
                 else
                 {
-                    if (fp_vpd->error == SEC_FILE_INSECURE_PATH)
+                    if (fp_vpd != M_NULLPTR && fp_vpd->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -2525,7 +2525,7 @@ static eReturnValues ata_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 }
                 else
                 {
-                    if (isl->error == SEC_FILE_INSECURE_PATH)
+                    if (isl != M_NULLPTR && isl->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -2923,7 +2923,7 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                     }
                     else
                     {
-                        if (isl->error == SEC_FILE_INSECURE_PATH)
+                        if (isl != M_NULLPTR && isl->error == SEC_FILE_INSECURE_PATH)
                         {
                             ret = INSECURE_PATH;
                         }
@@ -3178,7 +3178,7 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 }
                 else
                 {
-                    if (isl->error == SEC_FILE_INSECURE_PATH)
+                    if (isl != M_NULLPTR && isl->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }
@@ -4195,7 +4195,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_Supported_NVMe_Logs(const tDevice* M_N
                     }
                     else
                     {
-                        if (pLogFile->error == SEC_FILE_INSECURE_PATH)
+                        if (pLogFile != M_NULLPTR && pLogFile->error == SEC_FILE_INSECURE_PATH)
                         {
                             retStatus = INSECURE_PATH;
                         }
@@ -4694,7 +4694,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                         }
                         else
                         {
-                            if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                            if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                             {
                                 ret = INSECURE_PATH;
                             }
@@ -4704,6 +4704,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                             }
                             safe_free_aligned(&logBuffer);
                             free_Secure_File_Info(&fp_log);
+                            return ret;
                         }
                     }
                     if (fileOpened)
@@ -4906,7 +4907,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_Log(const tDevice* M_NONNULL devi
                     }
                     else
                     {
-                        if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                        if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                         {
                             ret = INSECURE_PATH;
                         }
@@ -5061,7 +5062,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_Log(const tDevice* M_NONNULL devi
                     }
                     else
                     {
-                        if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                        if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                         {
                             ret = INSECURE_PATH;
                         }
@@ -5260,7 +5261,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_Log(const tDevice* M_NONNULL devi
                 }
                 else
                 {
-                    if (fp_log->error == SEC_FILE_INSECURE_PATH)
+                    if (fp_log != M_NULLPTR && fp_log->error == SEC_FILE_INSECURE_PATH)
                     {
                         ret = INSECURE_PATH;
                     }

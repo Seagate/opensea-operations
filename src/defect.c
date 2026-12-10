@@ -681,7 +681,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Defect_List_2(scsiDefectList2Param
             }
             else
             {
-                if (params->defectListFile->error == SEC_FILE_INSECURE_PATH)
+                if (params->defectListFile != M_NULLPTR && params->defectListFile->error == SEC_FILE_INSECURE_PATH)
                 {
                     ret = INSECURE_PATH;
                 }
