@@ -61,6 +61,12 @@ extern "C"
         const char* M_NULLABLE logExt   // optional /*extension for the log file. If NULL, set to .bin*/
     );
 
+    // Only for unparsed binary data retrieved from a device.
+    OPENSEA_OPERATIONS_API eReturnValues create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+        const tDevice* M_NONNULL device, secureFileInfo* M_NONNULL* M_NULLABLE file,
+        eLogFileNamingConvention logFileNamingConvention, const char* M_NULLABLE logPath,
+        const char* M_NULLABLE logName, const char* M_NULLABLE logExt);
+
     //-----------------------------------------------------------------------------
     //
     //  get_ATA_Log_Size(const tDevice *device, uint8_t logAddress, uint32_t *logFileSize, bool gpl, bool smart)

@@ -89,6 +89,21 @@ OPENSEA_OPERATIONS_API eReturnValues create_And_Open_Secure_Log_File_Dev_EZ(
                                            logName, safe_strlen(logName), logExt, safe_strlen(logExt));
 }
 
+OPENSEA_OPERATIONS_API eReturnValues create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+    const tDevice* M_NONNULL device, secureFileInfo* M_NONNULL* M_NULLABLE file,
+    eLogFileNamingConvention logFileNamingConvention, const char* M_NULLABLE logPath,
+    const char* M_NULLABLE logName, const char* M_NULLABLE logExt)
+{
+#if defined(OPENSEA_BINARY_DEVICE_LOG_POLICY_API)
+    const char* identifier = get_Drive_ID_For_Logfile_Name(device);
+    return create_And_Open_Secure_Binary_Device_Log_File(
+        identifier, safe_strlen(identifier), file, logFileNamingConvention, logPath,
+        safe_strnlen(logPath, OPENSEA_PATH_MAX), logName, safe_strlen(logName), logExt, safe_strlen(logExt));
+#else
+    return create_And_Open_Secure_Log_File_Dev_EZ(device, file, logFileNamingConvention, logPath, logName, logExt);
+#endif
+}
+
 M_PARAM_RO(1)
 M_PARAM_WO(3)
 OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log_Size(const tDevice* M_NONNULL device,
@@ -1982,7 +1997,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
                     }
                     if (!toBuffer && !fileOpened)
                     {
-                        if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_log,
+                        if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(device, &fp_log,
                                                                               NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
                                                                               logName, fileExtension))
                         {
@@ -2065,7 +2080,7 @@ OPENSEA_OPERATIONS_API eReturnValues get_ATA_Log(const tDevice* M_NONNULL device
             {
                 if (!toBuffer && !fileOpened)
                 {
-                    if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_log,
+                    if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(device, &fp_log,
                                                                           NAMING_SERIAL_NUMBER_DATE_TIME, filePath,
                                                                           logName, fileExtension))
                     {
@@ -2251,7 +2266,8 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Log(const tDevice* M_NONNULL devic
             ret = SUCCESS;
             if (!toBuffer && logName && fileExtension) // Because you can also get a log file & get it in buffer.
             {
-                if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_log, NAMING_SERIAL_NUMBER_DATE_TIME,
+                if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+                                   device, &fp_log, NAMING_SERIAL_NUMBER_DATE_TIME,
                                                                       filePath, logName, fileExtension))
                 {
                     // write the log to a file
@@ -2515,7 +2531,8 @@ static eReturnValues ata_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
         {
             if (saveToFile)
             {
-                if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
+                if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+                                   device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
                                                                       filePath, "TELEMETRY", "bin"))
                 {
                     if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -2884,7 +2901,8 @@ static eReturnValues scsi_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
                 uint8_t* temp               = M_NULLPTR;
                 if (saveToFile)
                 {
-                    if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
+                    if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+                                       device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
                                                                           filePath, "TELEMETRY", "bin"))
                     {
                         if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -3168,7 +3186,8 @@ static eReturnValues nvme_Pull_Telemetry_Log(const tDevice* M_NONNULL device,
         {
             if (saveToFile)
             {
-                if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
+                if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+                                   device, &isl, NAMING_SERIAL_NUMBER_DATE_TIME,
                                                                       filePath, "TELEMETRY", "bin"))
                 {
                     if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -4175,7 +4194,7 @@ OPENSEA_OPERATIONS_API eReturnValues pull_Supported_NVMe_Logs(const tDevice* M_N
                         safe_free(&logBuffer);
                         return MEMORY_FAILURE;
                     }
-                    if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(
+                    if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
                                        device, &pLogFile, NAMING_SERIAL_NUMBER_DATE_TIME, M_NULLPTR, logName, "bin"))
                     {
                         if (SEC_FILE_SUCCESS != secure_Write_File(pLogFile, logBuffer, uint64_to_sizet(size),
@@ -4687,7 +4706,8 @@ OPENSEA_OPERATIONS_API eReturnValues pull_FARM_LogPage(const tDevice* M_NONNULL 
                 {
                     if (!fileOpened)
                     {
-                        if (SUCCESS == create_And_Open_Secure_Log_File_Dev_EZ(device, &fp_log, fileNameType, filePath,
+                        if (SUCCESS == create_And_Open_Secure_Binary_Device_Log_File_Dev_EZ(
+                                           device, &fp_log, fileNameType, filePath,
                                                                               logType, "bin"))
                         {
                             fileOpened = true;

@@ -540,6 +540,18 @@ if host_machine.system() == 'linux' and defaultlib == 'static' and c.has_link_ar
             '-Wl,--wrap=scsi_Log_Sense_Cmd',
         ],
         build_by_default: false,
+    log_path_integration_test = executable(
+        'log-path-integration-test',
+        'Test/log_path_integration_test.c',
+        dependencies: [opensea_operations_dep, opensea_transport_dep, opensea_common_dep],
+        link_args: [
+            '-Wl,--wrap=create_And_Open_Secure_Binary_Device_Log_File',
+            '-Wl,--wrap=send_ATA_Read_Log_Ext_Cmd',
+            '-Wl,--wrap=ata_SMART_Read_Log',
+            '-Wl,--wrap=scsi_Log_Sense_Cmd',
+        ],
+        build_by_default: false,
     )
     test('log-open-errors', log_open_errors_test)
+    test('log-path-integration', log_path_integration_test)
 endif
