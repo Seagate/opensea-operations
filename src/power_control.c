@@ -2180,7 +2180,7 @@ OPENSEA_OPERATIONS_API eReturnValues set_Power_Consumption(const tDevice* M_NONN
 // Convert a power consumption identifier value to watts using the identifier's units.
 // Returns UINT64_MAX when the units code is not supported (the caller then treats the
 // entry as unsupported). Milliwatt and microwatt values are rounded to the nearest watt.
-static uint64_t power_Consumption_Value_To_Watts(const powerConsumptionIdentifier M_NONNULL* identifier)
+static uint64_t power_Consumption_Value_To_Watts(const powerConsumptionIdentifier * M_NONNULL identifier)
 {
     uint64_t watts = identifier->value;
     switch (identifier->units)
