@@ -906,6 +906,86 @@ extern "C"
                                                          bool                     dexcptMode,
                                                          bool                     driveDefault);
 
+    //-----------------------------------------------------------------------------
+    //
+    //  set_AWRE_Mode(const tDevice *device, bool awreMode, bool driveDefault)
+    //
+    //! \brief   Description:  Set SAS Read/Write Error Recovery AWRE (Automatic Write Reallocation Enabled)
+    //
+    //  Entry:
+    //!   \param device - pointer to the device structure
+    //!   \param awreMode - 0 = off, 1 = on
+    //!   \param driveDefault - restore to the drive's default value
+    //  Exit:
+    //!   \return SUCCESS = pass, FAILURE = failed to change the feature, NOT_SUPPORTED = feature not supported on this
+    //!   device
+    //
+    //-----------------------------------------------------------------------------
+    M_PARAM_RO(1)
+    OPENSEA_OPERATIONS_API eReturnValues set_AWRE_Mode(const tDevice* M_NONNULL device,
+                                                       bool                     awreMode,
+                                                       bool                     driveDefault);
+
+    //-----------------------------------------------------------------------------
+    //
+    //  set_ARRE_Mode(const tDevice *device, bool arreMode, bool driveDefault)
+    //
+    //! \brief   Description:  Set SAS Read/Write Error Recovery ARRE (Automatic Read Reallocation Enabled)
+    //
+    //  Entry:
+    //!   \param device - pointer to the device structure
+    //!   \param arreMode - 0 = off, 1 = on
+    //!   \param driveDefault - restore to the drive's default value
+    //  Exit:
+    //!   \return SUCCESS = pass, FAILURE = failed to change the feature, NOT_SUPPORTED = feature not supported on this
+    //!   device
+    //
+    //-----------------------------------------------------------------------------
+    M_PARAM_RO(1)
+    OPENSEA_OPERATIONS_API eReturnValues set_ARRE_Mode(const tDevice* M_NONNULL device,
+                                                       bool                     arreMode,
+                                                       bool                     driveDefault);
+
+    //-----------------------------------------------------------------------------
+    //
+    //  set_AWRE_Mode(const tDevice *device, bool awreMode, bool driveDefault)
+    //
+    //! \brief   Description:  Set SAS Read/Write Error Recovery AWRE (Automatic Write Reallocation Enabled)
+    //
+    //  Entry:
+    //!   \param device - pointer to the device structure
+    //!   \param awreMode - 0 = off, 1 = on
+    //!   \param driveDefault - restore to the drive's default value
+    //  Exit:
+    //!   \return SUCCESS = pass, FAILURE = failed to change the feature, NOT_SUPPORTED = feature not supported on this
+    //!   device
+    //
+    //-----------------------------------------------------------------------------
+    M_PARAM_RO(1)
+    OPENSEA_OPERATIONS_API eReturnValues set_AWRE_Mode(const tDevice* M_NONNULL device,
+                                                       bool                     awreMode,
+                                                       bool                     driveDefault);
+
+    //-----------------------------------------------------------------------------
+    //
+    //  set_ARRE_Mode(const tDevice *device, bool arreMode, bool driveDefault)
+    //
+    //! \brief   Description:  Set SAS Read/Write Error Recovery ARRE (Automatic Read Reallocation Enabled)
+    //
+    //  Entry:
+    //!   \param device - pointer to the device structure
+    //!   \param arreMode - 0 = off, 1 = on
+    //!   \param driveDefault - restore to the drive's default value
+    //  Exit:
+    //!   \return SUCCESS = pass, FAILURE = failed to change the feature, NOT_SUPPORTED = feature not supported on this
+    //!   device
+    //
+    //-----------------------------------------------------------------------------
+    M_PARAM_RO(1)
+    OPENSEA_OPERATIONS_API eReturnValues set_ARRE_Mode(const tDevice* M_NONNULL device,
+                                                       bool                     arreMode,
+                                                       bool                     driveDefault);
+
 #define SMART_ERROR_STATE_MASK                                                                                         \
     0x0F // highnibble is vendor unique. use this to look at the low nibble and match a state to the enum below
     typedef enum eSMARTErrorStateEnum // Low nibble only!!! high nibble is vendor unique!

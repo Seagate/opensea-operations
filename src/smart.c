@@ -30,6 +30,7 @@
 #include "logs.h"
 #include "nvme_operations.h"
 #include "operations_Common.h"
+#include "operations.h" // for setting the read/write error recovery mode page (AWRE/ARRE)
 #include "seagate_operations.h"
 #include "smart.h"
 #include "usb_hacks.h"
@@ -6244,6 +6245,170 @@ OPENSEA_OPERATIONS_API eReturnValues set_DEXCPT_Mode(const tDevice* M_NONNULL de
         else
         {
             ret = NOT_SUPPORTED; // leave as this since the drive doesn't support this mode page
+        }
+    }
+    return ret;
+}
+
+// reads the read/write error recovery mode page and returns the AWRE (bit 7) and/or ARRE (bit 6) bits of its byte 2
+static eReturnValues get_read_write_error_recovery_bits(const tDevice* M_NONNULL   device,
+                                                        eScsiModePageControl        mpc,
+                                                        bool* M_NULLABLE            awreEnabled,
+                                                        bool* M_NULLABLE            arreEnabled)
+{
+    eReturnValues ret = NOT_SUPPORTED;
+    DECLARE_ZERO_INIT_ARRAY(uint8_t, readWriteErrorRecovery,
+                            MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH);
+    bool sixByte = false;
+    if (SUCCESS == get_SCSI_Mode_Page(device, mpc, MP_READ_WRITE_ERROR_RECOVERY, 0, M_NULLPTR, M_NULLPTR, true,
+                                      readWriteErrorRecovery,
+                                      MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH, M_NULLPTR,
+                                      &sixByte))
+    {
+        uint16_t modeDataLen  = UINT16_C(0);
+        uint16_t blockDescLen = UINT16_C(0);
+        get_SBC_Mode_Header_Blk_Desc_Fields(
+            sixByte, readWriteErrorRecovery, MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH,
+            &modeDataLen, M_NULLPTR, M_NULLPTR, M_NULLPTR, &blockDescLen, M_NULLPTR, M_NULLPTR);
+        uint16_t headerLength = sixByte ? MODE_PARAMETER_HEADER_6_LEN : MODE_PARAMETER_HEADER_10_LEN;
+        headerLength += blockDescLen;
+        if (modeDataLen > 0 &&
+            get_bit_range_uint8(readWriteErrorRecovery[headerLength + 0], 5, 0) == MP_READ_WRITE_ERROR_RECOVERY &&
+            readWriteErrorRecovery[headerLength + 1] == 0x0A)
+        {
+            if (awreEnabled != M_NULLPTR)
+            {
+                *awreEnabled = (readWriteErrorRecovery[headerLength + 2] & BIT7) != 0;
+            }
+            if (arreEnabled != M_NULLPTR)
+            {
+                *arreEnabled = (readWriteErrorRecovery[headerLength + 2] & BIT6) != 0;
+            }
+            ret = SUCCESS;
+        }
+    }
+    return ret;
+}
+
+M_PARAM_RO(1)
+OPENSEA_OPERATIONS_API eReturnValues set_AWRE_Mode(const tDevice* M_NONNULL device,
+                                                   bool                     awreMode,
+                                                   bool                     driveDefault)
+{
+    eReturnValues ret = NOT_SUPPORTED;
+    if (get_Device_DriveType(device) == SCSI_DRIVE)
+    {
+        bool targetMode = awreMode;
+        if (driveDefault)
+        {
+            if (NOT_SUPPORTED == get_read_write_error_recovery_bits(device, MPC_DEFAULT_VALUES, &targetMode,
+                                                                    M_NULLPTR))
+            {
+                return FAILURE;
+            }
+        }
+        DECLARE_ZERO_INIT_ARRAY(uint8_t, readWriteErrorRecovery,
+                                MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH);
+        bool sixByte = false;
+        if (SUCCESS == get_SCSI_Mode_Page(device, MPC_CURRENT_VALUES, MP_READ_WRITE_ERROR_RECOVERY, 0, M_NULLPTR,
+                                          M_NULLPTR, true, readWriteErrorRecovery,
+                                          MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH,
+                                          M_NULLPTR, &sixByte))
+        {
+            uint16_t modeDataLen  = UINT16_C(0);
+            uint16_t blockDescLen = UINT16_C(0);
+            get_SBC_Mode_Header_Blk_Desc_Fields(
+                sixByte, readWriteErrorRecovery, MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH,
+                &modeDataLen, M_NULLPTR, M_NULLPTR, M_NULLPTR, &blockDescLen, M_NULLPTR, M_NULLPTR);
+            uint16_t headerLength = sixByte ? MODE_PARAMETER_HEADER_6_LEN : MODE_PARAMETER_HEADER_10_LEN;
+            headerLength += blockDescLen;
+            if (modeDataLen > 0 &&
+                get_bit_range_uint8(readWriteErrorRecovery[headerLength + 0], 5, 0) ==
+                    MP_READ_WRITE_ERROR_RECOVERY &&
+                readWriteErrorRecovery[headerLength + 1] == 0x0A)
+            {
+                DECLARE_ZERO_INIT_ARRAY(uint8_t, pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN);
+                if (0 ==
+                    safe_memcpy(pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN, &readWriteErrorRecovery[headerLength],
+                                MP_READ_WRITE_ERROR_RECOVERY_LEN))
+                {
+                    if (targetMode)
+                    {
+                        pageData[2] |= BIT7;
+                    }
+                    else
+                    {
+                        pageData[2] &= C_CAST(uint8_t, ~BIT7);
+                    }
+                    ret = scsi_Set_Mode_Page(device, pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN, true);
+                }
+                else
+                {
+                    ret = FAILURE;
+                }
+            }
+        }
+    }
+    return ret;
+}
+
+M_PARAM_RO(1)
+OPENSEA_OPERATIONS_API eReturnValues set_ARRE_Mode(const tDevice* M_NONNULL device,
+                                                   bool                     arreMode,
+                                                   bool                     driveDefault)
+{
+    eReturnValues ret = NOT_SUPPORTED;
+    if (get_Device_DriveType(device) == SCSI_DRIVE)
+    {
+        bool targetMode = arreMode;
+        if (driveDefault)
+        {
+            if (NOT_SUPPORTED == get_read_write_error_recovery_bits(device, MPC_DEFAULT_VALUES, M_NULLPTR,
+                                                                    &targetMode))
+            {
+                return FAILURE;
+            }
+        }
+        DECLARE_ZERO_INIT_ARRAY(uint8_t, readWriteErrorRecovery,
+                                MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH);
+        bool sixByte = false;
+        if (SUCCESS == get_SCSI_Mode_Page(device, MPC_CURRENT_VALUES, MP_READ_WRITE_ERROR_RECOVERY, 0, M_NULLPTR,
+                                          M_NULLPTR, true, readWriteErrorRecovery,
+                                          MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH,
+                                          M_NULLPTR, &sixByte))
+        {
+            uint16_t modeDataLen  = UINT16_C(0);
+            uint16_t blockDescLen = UINT16_C(0);
+            get_SBC_Mode_Header_Blk_Desc_Fields(
+                sixByte, readWriteErrorRecovery, MP_READ_WRITE_ERROR_RECOVERY_LEN + SCSI_MODE_PAGE_MIN_HEADER_LENGTH,
+                &modeDataLen, M_NULLPTR, M_NULLPTR, M_NULLPTR, &blockDescLen, M_NULLPTR, M_NULLPTR);
+            uint16_t headerLength = sixByte ? MODE_PARAMETER_HEADER_6_LEN : MODE_PARAMETER_HEADER_10_LEN;
+            headerLength += blockDescLen;
+            if (modeDataLen > 0 &&
+                get_bit_range_uint8(readWriteErrorRecovery[headerLength + 0], 5, 0) ==
+                    MP_READ_WRITE_ERROR_RECOVERY &&
+                readWriteErrorRecovery[headerLength + 1] == 0x0A)
+            {
+                DECLARE_ZERO_INIT_ARRAY(uint8_t, pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN);
+                if (0 ==
+                    safe_memcpy(pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN, &readWriteErrorRecovery[headerLength],
+                                MP_READ_WRITE_ERROR_RECOVERY_LEN))
+                {
+                    if (targetMode)
+                    {
+                        pageData[2] |= BIT6;
+                    }
+                    else
+                    {
+                        pageData[2] &= C_CAST(uint8_t, ~BIT6);
+                    }
+                    ret = scsi_Set_Mode_Page(device, pageData, MP_READ_WRITE_ERROR_RECOVERY_LEN, true);
+                }
+                else
+                {
+                    ret = FAILURE;
+                }
+            }
         }
     }
     return ret;
