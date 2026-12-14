@@ -2270,20 +2270,13 @@ map_Watt_Value_To_Power_Consumption_Identifier_2(const tDevice* M_NONNULL device
     if (ret == SUCCESS)
     {
         if (identifiers.numberOfPCIdentifiers == 0) // to handle case when no descriptors are available
+        {
             return BAD_PARAMETER;
-
-        // ctc one line code change follows
+        }
         uint64_t roundedWatts = C_CAST(uint64_t, watts + 0.5);
 
-        bool exactMatchFound = false;
-        // now map the watt value to a power consumption identifier
-        // ctc had to change variable initialization of iter1 and inter2 to match now-nested for loops
-        uint8_t  iter1  = UINT8_C(0);
-        uint8_t  iter2  = UINT8_C(0);
-        uint8_t  pcId1  = UINT8_C(0xFF);
-        uint8_t  pcId2  = UINT8_C(0xFF);
-        uint64_t watts1 = UINT64_C(0);
-        uint64_t watts2 = UINT64_C(0);
+        uint8_t  closestBelowIdentifier = UINT8_C(0xFF);
+        uint64_t closestBelowWatts      = UINT64_C(0);
 
         ret = BAD_PARAMETER;
 
@@ -2292,145 +2285,70 @@ map_Watt_Value_To_Power_Consumption_Identifier_2(const tDevice* M_NONNULL device
         uint64_t maxSupportedWatts      = UINT64_C(0);
         uint8_t  minSupportedIdentifier = UINT8_C(0xFF);
         uint8_t  maxSupportedIdentifier = UINT8_C(0xFF);
-        bool     clampedMatch           = false;
 
-        // ctc changed to nested for loops here... not sure it's needed, but it's clearer
-        //         for (; iter1 < identifiers.numberOfpowerConsumptionIdentifiers /* && iter2 >= 0*/; iter1++,
-        //         iter2--)
-        for (; iter1 < identifiers.numberOfPCIdentifiers; iter1++)
+        // single pass over the set points: convert each value once, track the lowest and
+        // highest supported watt values, and find the closest set point at-or-below the request
+        for (uint8_t i = 0; i < identifiers.numberOfPCIdentifiers; i++)
         {
-            // ctc needed to reset iter2=0 to go through the for loop the next times... not sure why the code
-            // doesn't follow convention ctc and use for(initializer, condition, increment), but whatever.
-            // Nonstandard and goofy coding sytle, I guess
-            iter2 = 0;
-            for (; iter2 < identifiers.numberOfPCIdentifiers; iter2++)
+            uint64_t pcWatts = power_Consumption_Value_To_Watts(&identifiers.identifiers[i]);
+            if (pcWatts == UINT64_MAX) // units code not recognized, identifier data is unsupported
             {
-                uint64_t pcWatts1 = identifiers.identifiers[iter1].value;
-                uint64_t pcWatts2 = identifiers.identifiers[iter2].value;
-                // convert based on the units!
-                switch (identifiers.identifiers[iter1].units)
-                {
-                case 0: // gigawatts
-                    pcWatts1 *= UINT64_C(1000000000);
-                    break;
-                case 1: // megawatts
-                    pcWatts1 *= UINT64_C(1000000);
-                    break;
-                case 2: // kilowatts
-                    pcWatts1 *= UINT64_C(1000);
-                    break;
-                case 3: // watts
-                    break;
-                case 4: // milliwatts
-                    // ctc properly round milliwatts values
-                    pcWatts1 = (pcWatts1 + UINT64_C(500)) / UINT64_C(1000);
-                    break;
-                case 5: // microwatts
-                    // ctc properly round microwatts values
-                    pcWatts1 = (pcWatts1 + UINT64_C(500000)) / UINT64_C(1000000);
-                    break;
-                default:
-                    ret = NOT_SUPPORTED;
-                    break;
-                }
-                // ctc change code line below to switch on [iter2] instead of [iter1]
-                switch (identifiers.identifiers[iter2].units)
-                {
-                case 0: // gigawatts
-                    pcWatts2 *= UINT64_C(1000000000);
-                    break;
-                case 1: // megawatts
-                    pcWatts2 *= UINT64_C(1000000);
-                    break;
-                case 2: // kilowatts
-                    pcWatts2 *= UINT64_C(1000);
-                    break;
-                case 3: // watts
-                    break;
-                case 4: // milliwatts
-                    // ctc properly round milliwatts values
-                    pcWatts2 = (pcWatts2 + UINT64_C(500)) / UINT64_C(1000);
-                    break;
-                case 5: // microwatts
-                    // ctc properly round microwatts values
-                    pcWatts2 = (pcWatts2 + UINT64_C(500000)) / UINT64_C(1000000);
-                    break;
-                default:
-                    ret = NOT_SUPPORTED;
-                    break;
-                }
-                // track the lowest and highest supported watt values for out-of-range clamping
-                if (pcWatts1 != UINT64_MAX)
-                {
-                    if (pcWatts1 < minSupportedWatts)
-                    {
-                        minSupportedWatts      = pcWatts1;
-                        minSupportedIdentifier = identifiers.identifiers[iter1].identifierValue;
-                    }
-                    if (pcWatts1 > maxSupportedWatts)
-                    {
-                        maxSupportedWatts      = pcWatts1;
-                        maxSupportedIdentifier = identifiers.identifiers[iter1].identifierValue;
-                    }
-                }
-                if (pcWatts1 <= roundedWatts)
-                {
-                    if (watts - C_CAST(double, watts1) > watts - C_CAST(double, pcWatts1))
-                    {
-                        pcId1  = identifiers.identifiers[iter1].identifierValue;
-                        watts1 = pcWatts1;
-                        if (pcWatts1 == roundedWatts)
-                        {
-                            ret                         = SUCCESS;
-                            exactMatchFound             = true;
-                            *powerConsumptionIdentifier = identifiers.identifiers[iter1].identifierValue;
-                            break;
-                        }
-                    }
-                }
-                if (pcWatts2 <= roundedWatts)
-                {
-                    if (watts - C_CAST(double, watts2) > watts - C_CAST(double, pcWatts2))
-                    {
-                        pcId2  = identifiers.identifiers[iter2].identifierValue;
-                        watts2 = pcWatts2;
-                        if (pcWatts2 == roundedWatts)
-                        {
-                            ret                         = SUCCESS;
-                            exactMatchFound             = true;
-                            *powerConsumptionIdentifier = identifiers.identifiers[iter2].identifierValue;
-                            break;
-                        }
-                    }
-                }
+                return NOT_SUPPORTED;
+            }
+
+            if (pcWatts < minSupportedWatts)
+            {
+                minSupportedWatts      = pcWatts;
+                minSupportedIdentifier = identifiers.identifiers[i].identifierValue;
+            }
+            if (pcWatts > maxSupportedWatts)
+            {
+                maxSupportedWatts      = pcWatts;
+                maxSupportedIdentifier = identifiers.identifiers[i].identifierValue;
+            }
+
+            // keep the closest set point at-or-below the request (a strictly closer
+            // candidate replaces the current one; the first candidate wins ties)
+            if (pcWatts <= roundedWatts
+                && (closestBelowIdentifier == UINT8_C(0xFF)
+                    || (watts - C_CAST(double, pcWatts) < watts - C_CAST(double, closestBelowWatts))))
+            {
+                closestBelowIdentifier = identifiers.identifiers[i].identifierValue;
+                closestBelowWatts      = pcWatts;
+            }
+
+            if (pcWatts == roundedWatts) // exact match
+            {
+                ret                         = SUCCESS;
+                *powerConsumptionIdentifier = identifiers.identifiers[i].identifierValue;
+                closestBelowIdentifier      = identifiers.identifiers[i].identifierValue;
+                closestBelowWatts           = pcWatts;
+                break;
             }
         }
 
-        if (!exactMatchFound)
+        bool clampedMatch = false;
+        if (ret != SUCCESS)
         {
-            if (pcId1 == 0xFF && pcId2 == 0xFF && minSupportedIdentifier != 0xFF)
+            if (roundedWatts < minSupportedWatts)
             {
                 // the requested value is below the lowest supported set point, clamp to the lowest
                 ret                         = SUCCESS;
                 *powerConsumptionIdentifier = minSupportedIdentifier;
-                clampedMatch                 = true;
+                clampedMatch                = true;
+            }
+            else if (roundedWatts >= maxSupportedWatts)
+            {
+                // the requested value is above the highest supported set point, clamp to the highest
+                ret                         = SUCCESS;
+                *powerConsumptionIdentifier = maxSupportedIdentifier;
+                clampedMatch                = true;
             }
             else
             {
-                // now compare the best results between the two iterators to see which is closer to the best match, or
-                // is the best match need to check which one is closer and select it
-                if (watts - C_CAST(double, watts1) >= watts - C_CAST(double, watts2))
-                {
-                    ret                         = SUCCESS;
-                    *powerConsumptionIdentifier = pcId2;
-                }
-                else if (watts - C_CAST(double, watts1) <= watts - C_CAST(double, watts2))
-                {
-                    ret                         = SUCCESS;
-                    *powerConsumptionIdentifier = pcId1;
-                }
-                // value above the highest supported set point is clamped to the highest
-                clampedMatch = (maxSupportedWatts != UINT64_C(0) && roundedWatts >= maxSupportedWatts);
+                // between set points: select the closest set point at-or-below the request
+                ret                         = SUCCESS;
+                *powerConsumptionIdentifier = closestBelowIdentifier;
             }
         }
 
