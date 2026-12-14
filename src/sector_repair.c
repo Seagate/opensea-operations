@@ -736,14 +736,14 @@ get_Automatic_Reallocation_Support(const tDevice* M_NONNULL device,
 
                 if (automaticReadReallocationEnabled != M_NULLPTR)
                 {
-                    if (readWriteErrorRecoveryMP[headerLength + 2] & BIT7)
+                    if (readWriteErrorRecoveryMP[headerLength + 2] & BIT6)
                     {
                         *automaticReadReallocationEnabled = true;
                     }
                 }
                 if (automaticWriteReallocationEnabled != M_NULLPTR)
                 {
-                    if (readWriteErrorRecoveryMP[headerLength + 2] & BIT6)
+                    if (readWriteErrorRecoveryMP[headerLength + 2] & BIT7)
                     {
                         *automaticWriteReallocationEnabled = true;
                     }
