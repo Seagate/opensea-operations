@@ -263,6 +263,44 @@ extern "C"
                                                    double                   watts,
                                                    uint8_t* M_NONNULL       powerConsumptionIdentifier);
 
+    //-----------------------------------------------------------------------------
+    //
+    //  map_Watt_Value_To_Power_Consumption_Identifier_2(const tDevice *device, double watts, uint8_t
+    //  *powerConsumptionIdentifier, double *selectedWatts, bool *clampedToSupportedLimit)
+    //
+    //! \brief  Maps a value in Watts to a power condition identifier supported by the drive. Same behavior as
+    //!   map_Watt_Value_To_Power_Consumption_Identifier(), additionally reporting the matched watt value and
+    //!   whether the input was clamped to a supported limit (the lowest or highest supported set point) instead
+    //!   of being rejected or mapped to an invalid identifier.
+    //
+    //  Entry:
+    //!   \param [in] device - file descriptor
+    //!   \param [in] watts - value in watts to search for. Values above the highest supported set point will be
+    //!   clamped to that highest set point, and values below the lowest supported set point will be clamped to
+    //!   that lowest set point.
+    //!   \param [out] powerConsumptionIdentifier - will be set to the value of the power consumption identifier
+    //!   that most closely matches the incoming watt value.
+    //!   \param [out] selectedWatts - will be set to the watt value of the selected power consumption identifier.
+    //!   May be M_NULLPTR to not report the selected watt value.
+    //!   \param [out] clampedToSupportedLimit - will be set to true if the incoming watt value was clamped to
+    //!   the lowest or highest supported set point, false if a supported set point was matched within range.
+    //!   May be M_NULLPTR to not report clamping.
+    //!
+    //  Exit:
+    //!   \return SUCCESS = good, !SUCCESS something went wrong see error codes
+    //
+    //-----------------------------------------------------------------------------
+    M_PARAM_RO(1)
+    M_PARAM_WO(3)
+    M_PARAM_WO(4)
+    M_PARAM_WO(5)
+    OPENSEA_OPERATIONS_API eReturnValues
+    map_Watt_Value_To_Power_Consumption_Identifier_2(const tDevice* M_NONNULL device,
+                                                     double                   watts,
+                                                     uint8_t* M_NONNULL       powerConsumptionIdentifier,
+                                                     double* M_NULLABLE       selectedWatts,
+                                                     bool*   M_NULLABLE       clampedToSupportedLimit);
+
     M_PARAM_RO(1)
     OPENSEA_OPERATIONS_API eReturnValues enable_Disable_APM_Feature(const tDevice* M_NONNULL device, bool enable);
 

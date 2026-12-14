@@ -2177,6 +2177,38 @@ OPENSEA_OPERATIONS_API eReturnValues set_Power_Consumption(const tDevice* M_NONN
     return ret;
 }
 
+// Convert a power consumption identifier value to watts using the identifier's units.
+// Returns UINT64_MAX when the units code is not supported (the caller then treats the
+// entry as unsupported). Milliwatt and microwatt values are rounded to the nearest watt.
+static uint64_t power_Consumption_Value_To_Watts(const powerConsumptionIdentifier M_NONNULL* identifier)
+{
+    uint64_t watts = identifier->value;
+    switch (identifier->units)
+    {
+    case 0: // gigawatts
+        watts *= UINT64_C(1000000000);
+        break;
+    case 1: // megawatts
+        watts *= UINT64_C(1000000);
+        break;
+    case 2: // kilowatts
+        watts *= UINT64_C(1000);
+        break;
+    case 3: // watts
+        break;
+    case 4: // milliwatts
+        watts = (watts + UINT64_C(500)) / UINT64_C(1000);
+        break;
+    case 5: // microwatts
+        watts = (watts + UINT64_C(500000)) / UINT64_C(1000000);
+        break;
+    default:
+        watts = UINT64_MAX;
+        break;
+    }
+    return watts;
+}
+
 M_PARAM_RO(1)
 M_PARAM_WO(3)
 OPENSEA_OPERATIONS_API eReturnValues
@@ -2184,10 +2216,34 @@ map_Watt_Value_To_Power_Consumption_Identifier(const tDevice* M_NONNULL device,
                                                double                   watts,
                                                uint8_t* M_NONNULL       powerConsumptionIdentifier)
 {
+    // same behavior as map_Watt_Value_To_Power_Consumption_Identifier_2() without the output reporting
+    return map_Watt_Value_To_Power_Consumption_Identifier_2(device, watts, powerConsumptionIdentifier, M_NULLPTR,
+                                                            M_NULLPTR);
+}
+
+M_PARAM_RO(1)
+M_PARAM_WO(3)
+M_PARAM_WO(4)
+M_PARAM_WO(5)
+OPENSEA_OPERATIONS_API eReturnValues
+map_Watt_Value_To_Power_Consumption_Identifier_2(const tDevice* M_NONNULL device,
+                                                 double                   watts,
+                                                 uint8_t* M_NONNULL       powerConsumptionIdentifier,
+                                                 double* M_NULLABLE       selectedWatts,
+                                                 bool* M_NULLABLE         clampedToSupportedLimit)
+{
     eReturnValues               ret = NOT_SUPPORTED;
     powerConsumptionIdentifiers identifiers;
     M_INITIALIZE_STRUCTURE(&identifiers, sizeof(powerConsumptionIdentifiers));
     *powerConsumptionIdentifier = 0xFF; // invalid
+    if (selectedWatts != M_NULLPTR)
+    {
+        *selectedWatts = 0.0;
+    }
+    if (clampedToSupportedLimit != M_NULLPTR)
+    {
+        *clampedToSupportedLimit = false;
+    }
 
     ret = get_Power_Consumption_Identifiers(device, &identifiers);
 
@@ -2230,6 +2286,14 @@ map_Watt_Value_To_Power_Consumption_Identifier(const tDevice* M_NONNULL device,
         uint64_t watts2 = UINT64_C(0);
 
         ret = BAD_PARAMETER;
+
+        // lowest and highest supported watt values (used to clamp out-of-range requests)
+        uint64_t minSupportedWatts      = UINT64_MAX;
+        uint64_t maxSupportedWatts      = UINT64_C(0);
+        uint8_t  minSupportedIdentifier = UINT8_C(0xFF);
+        uint8_t  maxSupportedIdentifier = UINT8_C(0xFF);
+        bool     clampedMatch           = false;
+
         // ctc changed to nested for loops here... not sure it's needed, but it's clearer
         //         for (; iter1 < identifiers.numberOfpowerConsumptionIdentifiers /* && iter2 >= 0*/; iter1++,
         //         iter2--)
@@ -2295,6 +2359,20 @@ map_Watt_Value_To_Power_Consumption_Identifier(const tDevice* M_NONNULL device,
                     ret = NOT_SUPPORTED;
                     break;
                 }
+                // track the lowest and highest supported watt values for out-of-range clamping
+                if (pcWatts1 != UINT64_MAX)
+                {
+                    if (pcWatts1 < minSupportedWatts)
+                    {
+                        minSupportedWatts      = pcWatts1;
+                        minSupportedIdentifier = identifiers.identifiers[iter1].identifierValue;
+                    }
+                    if (pcWatts1 > maxSupportedWatts)
+                    {
+                        maxSupportedWatts      = pcWatts1;
+                        maxSupportedIdentifier = identifiers.identifiers[iter1].identifierValue;
+                    }
+                }
                 if (pcWatts1 <= roundedWatts)
                 {
                     if (watts - C_CAST(double, watts1) > watts - C_CAST(double, pcWatts1))
@@ -2330,17 +2408,47 @@ map_Watt_Value_To_Power_Consumption_Identifier(const tDevice* M_NONNULL device,
 
         if (!exactMatchFound)
         {
-            // now compare the best results between the two iterators to see which is closer to the best match, or
-            // is the best match need to check which one is closer and select it
-            if (watts - C_CAST(double, watts1) >= watts - C_CAST(double, watts2))
+            if (pcId1 == 0xFF && pcId2 == 0xFF && minSupportedIdentifier != 0xFF)
             {
+                // the requested value is below the lowest supported set point, clamp to the lowest
                 ret                         = SUCCESS;
-                *powerConsumptionIdentifier = pcId2;
+                *powerConsumptionIdentifier = minSupportedIdentifier;
+                clampedMatch                 = true;
             }
-            else if (watts - C_CAST(double, watts1) <= watts - C_CAST(double, watts2))
+            else
             {
-                ret                         = SUCCESS;
-                *powerConsumptionIdentifier = pcId1;
+                // now compare the best results between the two iterators to see which is closer to the best match, or
+                // is the best match need to check which one is closer and select it
+                if (watts - C_CAST(double, watts1) >= watts - C_CAST(double, watts2))
+                {
+                    ret                         = SUCCESS;
+                    *powerConsumptionIdentifier = pcId2;
+                }
+                else if (watts - C_CAST(double, watts1) <= watts - C_CAST(double, watts2))
+                {
+                    ret                         = SUCCESS;
+                    *powerConsumptionIdentifier = pcId1;
+                }
+                // value above the highest supported set point is clamped to the highest
+                clampedMatch = (maxSupportedWatts != UINT64_C(0) && roundedWatts >= maxSupportedWatts);
+            }
+        }
+
+        if (clampedMatch && clampedToSupportedLimit != M_NULLPTR)
+        {
+            *clampedToSupportedLimit = true;
+        }
+
+        if (ret == SUCCESS && selectedWatts != M_NULLPTR)
+        {
+            // resolve the watt value of the selected identifier
+            for (uint8_t i = 0; i < identifiers.numberOfPCIdentifiers; i++)
+            {
+                if (identifiers.identifiers[i].identifierValue == *powerConsumptionIdentifier)
+                {
+                    *selectedWatts = C_CAST(double, power_Consumption_Value_To_Watts(&identifiers.identifiers[i]));
+                    break;
+                }
             }
         }
     }
