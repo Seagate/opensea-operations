@@ -769,9 +769,9 @@ OPENSEA_OPERATIONS_API eReturnValues get_SCSI_Mode_Page(const tDevice* M_NONNULL
                     if (subpage > 0)
                     {
                         // validate we received a subpage correctly
-                        if (modeBuffer[MODE_PARAMETER_HEADER_10_LEN + blockDescLen] & BIT6)
+                        if (modeBuffer[MODE_PARAMETER_HEADER_6_LEN + blockDescLen] & BIT6)
                         {
-                            if (subpage != modeBuffer[MODE_PARAMETER_HEADER_10_LEN + blockDescLen + 1])
+                            if (subpage != modeBuffer[MODE_PARAMETER_HEADER_6_LEN + blockDescLen + 1])
                             {
                                 // subpage value does not match the request
                                 ret = FAILURE;

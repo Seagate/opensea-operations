@@ -2118,257 +2118,191 @@ OPENSEA_OPERATIONS_API eReturnValues scsi_Update_Mode_Page(const tDevice* M_NONN
         mpc = MPC_DEFAULT_VALUES;
         break;
     }
-    if (modePage == MP_RETURN_ALL_PAGES ||
-        subpage == MP_SP_ALL_SUBPAGES) // if asking for all mode pages, all mode pages and subpages, or all subpages of
-                                       // a specific page, we need to handle it in here.
+    // Single page, all subpages of a page, and all pages requests share one flow now: probe
+    // the reported size, fetch the data, then walk the buffer issuing one mode select per
+    // page. For anything other than an all-pages request the fetch additionally validates
+    // that the returned page/subpage matches the request, so no extra command is needed.
+    bool wasRequestedAllPages = (modePage == MP_RETURN_ALL_PAGES || subpage == MP_SP_ALL_SUBPAGES);
+
+    // if resetting all pages, check if the RTD bit is supported to simplify the process...-TJE
+    if (mpc == MPC_DEFAULT_VALUES && modePage == MP_RETURN_ALL_PAGES && subpage == MP_SP_ALL_SUBPAGES &&
+        scsi_MP_Reset_To_Defaults_Supported(device))
     {
-        // if resetting all pages, check if the RTD bit is supported to simplify the process...-TJE
-        if (mpc == MPC_DEFAULT_VALUES && modePage == MP_RETURN_ALL_PAGES && subpage == MP_SP_ALL_SUBPAGES &&
-            scsi_MP_Reset_To_Defaults_Supported(device))
+        // requesting to reset all mode pages. Send the mode select command with the RTD bit set.
+        ret = scsi_Mode_Select_10(device, 0, true, true, true, M_NULLPTR, 0);
+        if (is_Invalid_Opcode(device->drive_info.lastCommandSenseData, SPC3_SENSE_LEN))
         {
-            // requesting to reset all mode pages. Send the mode select command with the RTD bit set.
-            ret = scsi_Mode_Select_10(device, 0, true, true, true, M_NULLPTR, 0);
-            if (is_Invalid_Opcode(device->drive_info.lastCommandSenseData, SPC3_SENSE_LEN))
-            {
-                // retry with 6 byte command since 10 byte op code was not recognizd.
-                ret = scsi_Mode_Select_6(device, 0, true, true, true, M_NULLPTR, 0);
-            }
+            // retry with 6 byte command since 10 byte op code was not recognizd.
+            ret = scsi_Mode_Select_6(device, 0, true, true, true, M_NULLPTR, 0);
         }
-        else
+        return ret;
+    }
+
+    // Probe the reported size of the requested page(s), then fetch them.
+    if (SUCCESS == get_SCSI_Mode_Page_Size(device, mpc, modePage, subpage, &modePageLength))
+    {
+        uint8_t* modeData = C_CAST(uint8_t*, safe_calloc_aligned(modePageLength, sizeof(uint8_t),
+                                                                 get_Device_IO_Minimum_Alignment(device)));
+        if (modeData == M_NULLPTR)
         {
-            if (SUCCESS == get_SCSI_Mode_Page_Size(device, MPC_CURRENT_VALUES, modePage, subpage, &modePageLength))
+            return MEMORY_FAILURE;
+        }
+        // now read all the data
+        bool used6ByteCmd = false;
+        if (SUCCESS == get_SCSI_Mode_Page(device, mpc, modePage, subpage, M_NULLPTR, M_NULLPTR, true, modeData,
+                                          modePageLength, M_NULLPTR, &used6ByteCmd))
+        {
+            // now we need to loop through each page, and send it to the drive as a new mode select command.
+            uint32_t offset                = UINT32_C(0);
+            uint16_t blockDescriptorLength = UINT16_C(0);
+            uint16_t modeDataLen           = UINT16_C(0);
+
+            get_SBC_Mode_Header_Blk_Desc_Fields(used6ByteCmd, modeData, modePageLength, &modeDataLen, M_NULLPTR,
+                                                M_NULLPTR, M_NULLPTR, &blockDescriptorLength, M_NULLPTR,
+                                                M_NULLPTR);
+            if (used6ByteCmd)
             {
-                uint8_t* modeData = C_CAST(uint8_t*, safe_calloc_aligned(modePageLength, sizeof(uint8_t),
-                                                                         get_Device_IO_Minimum_Alignment(device)));
-                if (modeData == M_NULLPTR)
-                {
-                    return MEMORY_FAILURE;
-                }
-                // now read all the data
-                bool used6ByteCmd = false;
-                if (SUCCESS == get_SCSI_Mode_Page(device, mpc, modePage, subpage, M_NULLPTR, M_NULLPTR, true, modeData,
-                                                  modePageLength, M_NULLPTR, &used6ByteCmd))
-                {
-                    // now we need to loop through each page, and send it to the drive as a new mode select command.
-                    uint32_t offset                = UINT32_C(0);
-                    uint16_t blockDescriptorLength = UINT16_C(0);
-                    uint16_t modeDataLen           = UINT16_C(0);
-
-                    get_SBC_Mode_Header_Blk_Desc_Fields(used6ByteCmd, modeData, modePageLength, &modeDataLen, M_NULLPTR,
-                                                        M_NULLPTR, M_NULLPTR, &blockDescriptorLength, M_NULLPTR,
-                                                        M_NULLPTR);
-                    if (used6ByteCmd)
-                    {
-                        offset = MODE_PARAMETER_HEADER_6_LEN;
-                    }
-                    else
-                    {
-                        offset = MODE_PARAMETER_HEADER_10_LEN;
-                    }
-                    offset += blockDescriptorLength;
-
-                    uint16_t currentPageLength = UINT16_C(0);
-                    uint16_t counter           = UINT16_C(0);
-                    uint16_t failedModeSelects = UINT16_C(0);
-                    for (; offset < modePageLength && modeDataLen > 0; offset += currentPageLength, ++counter)
-                    {
-                        uint8_t* currentPageToSet       = M_NULLPTR;
-                        uint16_t currentPageToSetLength = used6ByteCmd
-                                                              ? MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength
-                                                              : MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength;
-                        uint8_t  currentPage            = get_bit_range_uint8(modeData[offset + 0], 5, 0);
-                        uint8_t  currentSubPage         = UINT8_C(0);
-                        uint16_t currentPageOffset      = UINT16_C(0);
-                        if (modeData[offset] & BIT6)
-                        {
-                            // subpage format
-                            currentSubPage    = modeData[offset + 1];
-                            currentPageLength = M_BytesTo2ByteValue(modeData[offset + 2], modeData[offset + 3]) +
-                                                4; // add 4 bytes for page code, subpage code, & page length bytes
-                        }
-                        else
-                        {
-                            currentPageLength =
-                                modeData[offset + 1] + 2; // add 2 bytes for the page code and page length bytes
-                        }
-                        currentPageToSetLength += currentPageLength;
-                        currentPageToSet =
-                            M_REINTERPRET_CAST(uint8_t*, safe_calloc_aligned(currentPageToSetLength, sizeof(uint8_t),
-                                                                             get_Device_IO_Minimum_Alignment(device)));
-                        if (currentPageToSet == M_NULLPTR)
-                        {
-                            safe_free_aligned(&modeData);
-                            return MEMORY_FAILURE;
-                        }
-                        if (used6ByteCmd)
-                        {
-                            // copy header and block descriptors (if any)
-                            currentPageOffset = MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength;
-                            if (0 != safe_memcpy(currentPageToSet, currentPageToSetLength, &modeData[0],
-                                                 MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength))
-                            {
-                                ret = MEMORY_FAILURE;
-                                safe_free_aligned(&modeData);
-                                return ret;
-                            }
-                            // now zero out the reserved bytes for the mode select command
-                            currentPageToSet[0] = 0; // mode data length is reserved for mode select commands
-                            // leave medium type alone
-                            // leave device specific parameter alone???
-                            // leave block descriptor length alone in case we got some.
-                        }
-                        else
-                        {
-                            // copy header and block descriptors (if any)
-                            currentPageOffset = MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength;
-                            if (0 != safe_memcpy(currentPageToSet, currentPageToSetLength, &modeData[0],
-                                                 MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength))
-                            {
-                                ret = MEMORY_FAILURE;
-                                safe_free_aligned(&modeData);
-                                return ret;
-                            }
-                            // now zero out the reserved bytes for the mode select command
-                            currentPageToSet[0] = 0; // mode data length is reserved for mode select commands
-                            currentPageToSet[1] = 0;
-                            // leave medium type alone
-                            // leave device specific parameter alone???
-                            // leave block descriptor length alone in case we got some.
-                        }
-                        // now we need to copy the default data over now, then send it to the drive.
-                        if (0 != safe_memcpy(&currentPageToSet[currentPageOffset],
-                                             currentPageToSetLength - currentPageOffset, &modeData[offset],
-                                             currentPageLength))
-                        {
-                            ret = MEMORY_FAILURE;
-                            safe_free_aligned(&modeData);
-                            return ret;
-                        }
-                        bool pageFormat =
-                            currentPage == 0 ? false : true;        // set to false when reading vendor unique page zero
-                        bool savable = modeData[offset + 0] & BIT7; // use this to save pages. This bit says whether the
-                                                                    // page/settings can be saved or not.
-                        if (used6ByteCmd)
-                        {
-                            if (SUCCESS != scsi_Mode_Select_6(device, C_CAST(uint8_t, currentPageToSetLength),
-                                                              pageFormat, savable, false, currentPageToSet,
-                                                              currentPageToSetLength))
-                            {
-                                ++failedModeSelects;
-                                printf("WARNING! Unable to reset page %" PRIX8 "h", currentPage);
-                                if (currentSubPage != 0)
-                                {
-                                    printf(" - %" PRIX8 "h", currentSubPage);
-                                }
-                                else
-                                {
-                                    print_str("\n");
-                                }
-                            }
-                            else
-                            {
-                                ret = SUCCESS;
-                            }
-                        }
-                        else
-                        {
-                            if (SUCCESS != scsi_Mode_Select_10(device, currentPageToSetLength, pageFormat, savable,
-                                                               false, currentPageToSet, currentPageToSetLength))
-                            {
-                                ++failedModeSelects;
-                                printf("WARNING! Unable to reset page %" PRIX8 "h", currentPage);
-                                if (currentSubPage != 0)
-                                {
-                                    printf(" - %" PRIX8 "h", currentSubPage);
-                                }
-                                else
-                                {
-                                    print_str("\n");
-                                }
-                            }
-                            else
-                            {
-                                ret = SUCCESS;
-                            }
-                        }
-                        safe_free_aligned(&currentPageToSet);
-                        if (currentPage == 0)
-                        {
-                            // This buffer always ends at page 0 since page zero is specifically the last page to be
-                            // returned. Use this as an exit point if we hit it to prevent looping through things we do
-                            // not need to go through.
-                            break;
-                        }
-                    }
-                    if (counter > 0 && counter == failedModeSelects)
-                    {
-                        ret = FAILURE;
-                    }
-                }
-                else
-                {
-                    ret = FAILURE;
-                }
-                safe_free_aligned(&modeData);
+                offset = MODE_PARAMETER_HEADER_6_LEN;
             }
             else
             {
-                // mode page not supported most likely
+                offset = MODE_PARAMETER_HEADER_10_LEN;
             }
-        }
-    }
-    else
-    {
-        // individual page...easy peasy
-        if (SUCCESS == get_SCSI_Mode_Page_Size(device, MPC_CURRENT_VALUES, modePage, subpage, &modePageLength))
-        {
-            uint8_t* modeData = C_CAST(uint8_t*, safe_calloc_aligned(modePageLength, sizeof(uint8_t),
+            offset += blockDescriptorLength;
+
+            // blockDescriptorLength is device-reported; if the header plus descriptor extend past the
+            // data we actually received the response is malformed. Treat it as not supported rather
+            // than walking it (this also avoids the 16-bit command length math below ever seeing a
+            // bogus descriptor length).
+            if (offset > modePageLength)
+            {
+                safe_free_aligned(&modeData);
+                return NOT_SUPPORTED;
+            }
+            uint32_t currentPageLength = UINT32_C(0);
+            uint16_t counter           = UINT16_C(0);
+            uint16_t failedModeSelects = UINT16_C(0);
+            for (; offset < modePageLength && modeDataLen > 0; offset += currentPageLength)
+            {
+                uint8_t* currentPageToSet       = M_NULLPTR;
+                uint16_t currentPageToSetLength = used6ByteCmd
+                                                      ? MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength
+                                                      : MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength;
+                uint8_t  currentPage            = get_bit_range_uint8(modeData[offset + 0], 5, 0);
+                uint8_t  currentSubPage         = UINT8_C(0);
+                uint16_t currentPageOffset      = UINT16_C(0);
+                if (modeData[offset] & BIT6)
+                {
+                    // subpage format
+                    // The header is 4 bytes long; if it does not fully fit in the data we received the
+                    // page is truncated/malformed, so stop the walk instead of reading past the buffer.
+                    if ((offset + UINT16_C(3)) >= modePageLength)
+                    {
+                        break;
+                    }
+                    currentSubPage = modeData[offset + 1];
+                    currentPageLength =
+                        M_STATIC_CAST(uint32_t, M_BytesTo2ByteValue(modeData[offset + 2],
+                                                                    modeData[offset + 3])) +
+                        UINT32_C(4); // add 4 bytes for page code, subpage code, &
+                                     // page length bytes
+                }
+                else
+                {
+                    // The header is 2 bytes long; same truncation guard as above.
+                    if ((offset + UINT16_C(1)) >= modePageLength)
+                    {
+                        break;
+                    }
+                    currentPageLength = M_STATIC_CAST(uint32_t, modeData[offset + 1]) +
+                                        UINT32_C(2); // add 2 bytes for the page code and page
+                                                     // length bytes
+                }
+                // The page length is device-reported and untrusted: treat the walk as malformed and stop
+                // if the page extends past the end of the data we actually received, or would overflow the
+                // 16-bit page command buffer (which also covers the 2-byte length value wrapping to zero).
+                if ((M_STATIC_CAST(uint32_t, offset) + currentPageLength > modePageLength) ||
+                    (M_STATIC_CAST(uint32_t, currentPageToSetLength) + currentPageLength > UINT16_MAX))
+                {
+                    break;
+                }
+                currentPageToSetLength = M_STATIC_CAST(
+                    uint16_t, M_STATIC_CAST(uint32_t, currentPageToSetLength) + currentPageLength);
+                currentPageToSet =
+                    M_REINTERPRET_CAST(uint8_t*, safe_calloc_aligned(currentPageToSetLength, sizeof(uint8_t),
                                                                      get_Device_IO_Minimum_Alignment(device)));
-            if (modeData == M_NULLPTR)
-            {
-                return MEMORY_FAILURE;
-            }
-            // now read all the data
-            bool used6ByteCmd = false;
-            if (SUCCESS == get_SCSI_Mode_Page(device, mpc, modePage, subpage, M_NULLPTR, M_NULLPTR, true, modeData,
-                                              modePageLength, M_NULLPTR, &used6ByteCmd))
-            {
-                uint16_t offset                = UINT16_C(0);
-                uint16_t blockDescriptorLength = UINT16_C(0);
-                uint16_t modeDataLen           = UINT16_C(0);
-                get_SBC_Mode_Header_Blk_Desc_Fields(used6ByteCmd, modeData, modePageLength, &modeDataLen, M_NULLPTR,
-                                                    M_NULLPTR, M_NULLPTR, &blockDescriptorLength, M_NULLPTR, M_NULLPTR);
+                if (currentPageToSet == M_NULLPTR)
+                {
+                    safe_free_aligned(&modeData);
+                    return MEMORY_FAILURE;
+                }
                 if (used6ByteCmd)
                 {
-                    offset = MODE_PARAMETER_HEADER_6_LEN;
+                    // copy header and block descriptors (if any)
+                    currentPageOffset = MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength;
+                    if (0 != safe_memcpy(currentPageToSet, currentPageToSetLength, &modeData[0],
+                                         MODE_PARAMETER_HEADER_6_LEN + blockDescriptorLength))
+                    {
+                        ret = MEMORY_FAILURE;
+                        safe_free_aligned(&modeData);
+                        return ret;
+                    }
                     // now zero out the reserved bytes for the mode select command
-                    modeData[0] = 0; // mode data length is reserved for mode select commands
+                    currentPageToSet[0] = 0; // mode data length is reserved for mode select commands
                     // leave medium type alone
                     // leave device specific parameter alone???
                     // leave block descriptor length alone in case we got some.
                 }
                 else
                 {
-                    offset = MODE_PARAMETER_HEADER_10_LEN;
+                    // copy header and block descriptors (if any)
+                    currentPageOffset = MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength;
+                    if (0 != safe_memcpy(currentPageToSet, currentPageToSetLength, &modeData[0],
+                                         MODE_PARAMETER_HEADER_10_LEN + blockDescriptorLength))
+                    {
+                        ret = MEMORY_FAILURE;
+                        safe_free_aligned(&modeData);
+                        return ret;
+                    }
                     // now zero out the reserved bytes for the mode select command
-                    modeData[0] = 0; // mode data length is reserved for mode select commands
-                    modeData[1] = 0;
+                    currentPageToSet[0] = 0; // mode data length is reserved for mode select commands
+                    currentPageToSet[1] = 0;
                     // leave medium type alone
                     // leave device specific parameter alone???
                     // leave block descriptor length alone in case we got some.
                 }
-                offset += blockDescriptorLength;
-                // now send the mode select command
-                bool pageFormat = modePage == 0 ? false : true; // set to false when reading vendor unique page zero
-                bool savable =
-                    modeData[offset + 0] &
-                    BIT7; // use this to save pages. This bit says whether the page/settings can be saved or not.
+                // now we need to copy the default data over now, then send it to the drive.
+                if (0 != safe_memcpy(&currentPageToSet[currentPageOffset],
+                                     currentPageToSetLength - currentPageOffset, &modeData[offset],
+                                     currentPageLength))
+                {
+                    ret = MEMORY_FAILURE;
+                    safe_free_aligned(&modeData);
+                    return ret;
+                }
+                // Count the select before issuing it so a walk that fails every
+                // issued select is reported as FAILURE, not NOT_SUPPORTED.
+                ++counter;
+                bool pageFormat =
+                    currentPage == 0 ? false : true;        // set to false when reading vendor unique page zero
+                bool savable = modeData[offset + 0] & BIT7; // use this to save pages. This bit says whether the
+                                                            // page/settings can be saved or not.
                 if (used6ByteCmd)
                 {
-                    if (SUCCESS != scsi_Mode_Select_6(device, C_CAST(uint8_t, modePageLength), pageFormat, savable,
-                                                      false, modeData, modePageLength))
+                    if (SUCCESS != scsi_Mode_Select_6(device, C_CAST(uint8_t, currentPageToSetLength),
+                                                      pageFormat, savable, false, currentPageToSet,
+                                                      currentPageToSetLength))
                     {
-                        ret = FAILURE;
+                        ++failedModeSelects;
+                        printf("WARNING! Unable to reset page %" PRIX8 "h", currentPage);
+                        if (currentSubPage != 0)
+                        {
+                            printf(" - %" PRIX8 "h", currentSubPage);
+                        }
+                        else
+                        {
+                            print_str("\n");
+                        }
                     }
                     else
                     {
@@ -2377,23 +2311,66 @@ OPENSEA_OPERATIONS_API eReturnValues scsi_Update_Mode_Page(const tDevice* M_NONN
                 }
                 else
                 {
-                    if (SUCCESS != scsi_Mode_Select_10(device, C_CAST(uint16_t, modePageLength), pageFormat, savable,
-                                                       false, modeData, modePageLength))
+                    if (SUCCESS != scsi_Mode_Select_10(device, currentPageToSetLength, pageFormat, savable,
+                                                       false, currentPageToSet, currentPageToSetLength))
                     {
-                        ret = FAILURE;
+                        ++failedModeSelects;
+                        printf("WARNING! Unable to reset page %" PRIX8 "h", currentPage);
+                        if (currentSubPage != 0)
+                        {
+                            printf(" - %" PRIX8 "h", currentSubPage);
+                        }
+                        else
+                        {
+                            print_str("\n");
+                        }
                     }
                     else
                     {
                         ret = SUCCESS;
                     }
                 }
+                safe_free_aligned(&currentPageToSet);
+                if (!wasRequestedAllPages)
+                {
+                    // A specific page request is a single validated page; stop
+                    // after its reset.
+                    break;
+                }
+                if (wasRequestedAllPages && currentPage == UINT8_C(0))
+                {
+                    // This buffer always ends at page 0 since page zero is specifically the last page
+                    // to be returned. The reset itself still happens (the vendor-unique page 0
+                    // handling above applies); break only to stop before walking past the list end.
+                    break;
+                }
             }
-            safe_free_aligned(&modeData);
+            if (counter > 0 && counter == failedModeSelects)
+            {
+                ret = FAILURE;
+            }
         }
         else
         {
-            // most likely not a supported page
+            ret = wasRequestedAllPages ? FAILURE : NOT_SUPPORTED;
+            if (!wasRequestedAllPages)
+            {
+                // The drive refused the read, or returned a page/subpage that does not match
+                // the request (some USB/SATLs ignore the subpage code); no mode selects were
+                // issued for it.
+                printf("WARNING! Unable to read mode page %" PRIX8 "h as requested.", modePage);
+                if (subpage != UINT8_C(0))
+                {
+                    printf(" - %" PRIX8 "h", subpage);
+                }
+                print_str(" No changes were made.\n");
+            }
         }
+        safe_free_aligned(&modeData);
+    }
+    else
+    {
+        // most likely not a supported page
     }
     return ret;
 }
