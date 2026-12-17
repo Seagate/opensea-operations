@@ -179,14 +179,11 @@ OPENSEA_OPERATIONS_API eReturnValues scsi_Set_NV_DIS(const tDevice* M_NONNULL de
     if (ret == SUCCESS)
     {
         // set up the mode parameter header
-        // mode data length
-        cachingModePage[0] =
-            M_Byte1(MP_CACHING_LEN + (MODE_PARAMETER_HEADER_10_LEN - 2)); // add 6 to omit the length bytes
-        cachingModePage[1] = M_Byte0(MP_CACHING_LEN + (MODE_PARAMETER_HEADER_10_LEN - 2));
-        // medium type
-        cachingModePage[2] = 0;
-        // device specific
-        cachingModePage[3] = 0;
+        // zero mode data length
+        cachingModePage[0] = RESERVED;
+        cachingModePage[1] = RESERVED;
+        // do not edit medium type
+        // do not edit device specific
         // reserved and LongLBA bit
         cachingModePage[4] = RESERVED;
         // reserved
@@ -198,16 +195,12 @@ OPENSEA_OPERATIONS_API eReturnValues scsi_Set_NV_DIS(const tDevice* M_NONNULL de
         if (!nv_disEnableDisable)
         {
             // Disable the NV Cache (set the NV_DIS to one)
-            cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12] |= BIT0;
+            cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12] = set_uint8_bit(cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12], 0);
         }
         else
         {
             // Enable the NV Cache (set the NV_DIS to zero)
-            // turn the bit off if it is already set
-            if (cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12] & BIT0)
-            {
-                cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12] ^= BIT0;
-            }
+            cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12] = clear_uint8_bit(cachingModePage[MODE_PARAMETER_HEADER_10_LEN + 12], 0);
         }
         // send the mode select command
         ret = scsi_Mode_Select_10(device, MP_CACHING_LEN + MODE_PARAMETER_HEADER_10_LEN, true, true, false,
