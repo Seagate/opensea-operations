@@ -52,12 +52,23 @@ static M_INLINE void fill_SATA_Phy_Events_To_Structure(ptrSATAPhyEventCounters M
         for (uint16_t offset = UINT16_C(4); offset < UINT16_C(512);
              offset += C_CAST(uint16_t, UINT16_C(2) + counterLength))
         {
+            // The largest descriptor (64-bit value) occupies bytes offset..offset+9, so
+            // stop if even the two ID bytes would not fit before the end of data.
+            if (C_CAST(uint32_t, offset) + UINT32_C(1) >= dataLength)
+            {
+                break;
+            }
+            if (counters->numberOfCounters >= MAX_PHY_EVENT_COUNTERS)
+            {
+                break;
+            }
             counters->counters[counters->numberOfCounters].rawID =
                 M_BytesTo2ByteValue(phyEventLog[offset + 1], phyEventLog[offset]);
             if (counters->counters[counters->numberOfCounters].rawID == 0)
             {
-                // subtract one since this counter was not valid
-                counters->numberOfCounters -= 1;
+                // a zero ID ends the list; the entry was never counted, so just stop
+                // (old code decremented here: 0-1 underflowed to 255 on the first
+                // descriptor and quietly dropped the last real counter otherwise)
                 break;
             }
             uint16_t counterBits = get_bit_range_uint16(counters->counters[counters->numberOfCounters].rawID, 14, 12);
@@ -100,8 +111,10 @@ static M_INLINE void fill_SATA_Phy_Events_To_Structure(ptrSATAPhyEventCounters M
                 counterLength = 0;
                 break;
             }
-            if (counterLength == 0)
+            if (counterLength == 0 ||
+                C_CAST(uint32_t, offset) + UINT32_C(2) + counterLength > dataLength)
             {
+                // unknown length or the value field runs off the end of the log page
                 break;
             }
             counters->numberOfCounters += 1;
