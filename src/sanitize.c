@@ -663,6 +663,9 @@ static eReturnValues sanitize_Poll_For_Progress(const tDevice* M_NONNULL device,
     print_Time_To_Screen(M_NULLPTR, M_NULLPTR, M_NULLPTR, &minutes, &seconds);
     print_str("\n");
     eSanitizeStatus sanitizeInProgress = SANITIZE_STATUS_IN_PROGRESS;
+    // keep the USB bus from entering idle power mode during the progress waits; failures are
+    // not fatal. same pattern as poll_DST_Progress
+    os_Disable_Idle_Power(device);
     while (sanitizeInProgress == SANITIZE_STATUS_IN_PROGRESS)
     {
         delay_Seconds(delayTime);
@@ -694,6 +697,7 @@ static eReturnValues sanitize_Poll_For_Progress(const tDevice* M_NONNULL device,
             break;
         }
     }
+    os_Restore_Idle_Power(device);
     if (VERBOSITY_QUIET < device->deviceVerbosity)
     {
         print_str("\n");

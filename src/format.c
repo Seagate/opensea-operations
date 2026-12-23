@@ -459,6 +459,9 @@ OPENSEA_OPERATIONS_API eReturnValues run_Format_Unit(const tDevice* M_NONNULL de
             default:
                 break;
             }
+            // keep the USB bus from entering idle power mode during the progress waits; failures are
+            // not fatal. same pattern as poll_DST_Progress
+            os_Disable_Idle_Power(device);
             delay_Seconds(2); // 2 second delay to make sure it starts (and on SSD this may be enough for it to finish
                               // immediately)
             if (VERBOSITY_QUIET < device->deviceVerbosity)
@@ -492,6 +495,7 @@ OPENSEA_OPERATIONS_API eReturnValues run_Format_Unit(const tDevice* M_NONNULL de
                 }
                 delay_Seconds(delayTimeSeconds); // time set above
             }
+            os_Restore_Idle_Power(device);
             ret = get_Format_Progress(device, &progress);
             if (ret == SUCCESS && progress < 100.00)
             {
@@ -2011,6 +2015,9 @@ OPENSEA_OPERATIONS_API eReturnValues set_Sector_Configuration_With_Force(const t
         os_Get_Exclusive(M_CONST_CAST(tDevice*, device));
         os_Lock_Device(device);
         os_Unmount_File_Systems_On_Device(device);
+        // The operation may block for up to an hour on ATA drives. Keep the USB bus from entering
+        // idle power mode while it runs. Failures are not fatal.
+        os_Disable_Idle_Power(device);
         if (get_Device_DriveType(device) == ATA_DRIVE)
         {
             uint16_t descriptorCheck = UINT16_C(0);
@@ -2113,6 +2120,7 @@ OPENSEA_OPERATIONS_API eReturnValues set_Sector_Configuration_With_Force(const t
                 }
             }
         }
+        os_Restore_Idle_Power(device);
         os_Unlock_Device(device);
     }
     return ret;
@@ -2349,6 +2357,9 @@ OPENSEA_OPERATIONS_API eReturnValues run_NVMe_Format(const tDevice* M_NONNULL de
     {
         uint32_t delayTimeSeconds = UINT32_C(5);
         uint8_t  progress         = UINT8_C(0);
+        // keep the USB bus from entering idle power mode during the progress waits; failures are
+        // not fatal. same pattern as poll_DST_Progress
+        os_Disable_Idle_Power(device);
         // 2 second delay to make sure it starts (and on SSD this may be enough for it to finish immediately in some
         // cases)
         delay_Seconds(2);
@@ -2371,6 +2382,7 @@ OPENSEA_OPERATIONS_API eReturnValues run_NVMe_Format(const tDevice* M_NONNULL de
             }
             delay_Seconds(delayTimeSeconds); // time set above
         }
+        os_Restore_Idle_Power(device);
         if (VERBOSITY_QUIET < device->deviceVerbosity)
         {
             print_str("\n");

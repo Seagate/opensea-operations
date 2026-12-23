@@ -856,6 +856,9 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues run_SMART_Offline(const tDevi
                                                // though the device will not tell us a real percent complete here.
                 uint16_t pollCounter = UINT16_C(0);
 #endif // ENABLE_SMART_OFFLINE_ROUTINE_POLLING
+                // keep the USB bus from entering idle power mode during the countdown; failures are
+                // not fatal. same pattern as poll_DST_Progress
+                os_Disable_Idle_Power(device);
                 while (countDownSecondsRemaining > 0
 #if defined ENABLE_SMART_OFFLINE_ROUTINE_POLLING
                        && inProgress
@@ -912,6 +915,7 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues run_SMART_Offline(const tDevi
                     }
 #endif // ENABLE_SMART_OFFLINE_ROUTINE_POLLING
                 }
+                os_Restore_Idle_Power(device);
                 // print this to finish the countdown to zero.-TJE
                 print_str("\r 0 hours,  0 minutes,  0 seconds remaining\n");
                 if (SUCCESS == get_SMART_Offline_Status(device, &status))

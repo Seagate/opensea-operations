@@ -1559,6 +1559,9 @@ M_PARAM_RO(2) static eReturnValues poll_Depop_Progress(const tDevice* M_NONNULL 
     {
         print_str("\n");
     }
+    // keep the USB bus from entering idle power mode during the progress waits; failures are
+    // not fatal. same pattern as poll_DST_Progress
+    os_Disable_Idle_Power(device);
     do
     {
         delay_Seconds(delayTime);
@@ -1581,6 +1584,7 @@ M_PARAM_RO(2) static eReturnValues poll_Depop_Progress(const tDevice* M_NONNULL 
             }
         }
     } while ((depopStatus == DEPOP_IN_PROGRESS || depopStatus == DEPOP_REPOP_IN_PROGRESS) && progressCheck == SUCCESS);
+    os_Restore_Idle_Power(device);
     if (progressCheck == SUCCESS)
     {
         switch (depopStatus)

@@ -1734,6 +1734,9 @@ static eReturnValues start_IDD_Operation(const tDevice* M_NONNULL device,
     }
     uint32_t commandTimeSeconds =
         C_CAST(uint32_t, get_tDevice_Last_Command_Completion_Time_NS(device) / UINT64_C(1000000000));
+    // keep the USB bus from entering idle power mode during the settle wait; failures are
+    // not fatal. same pattern as poll_DST_Progress
+    os_Disable_Idle_Power(device);
     if (commandTimeSeconds < IDD_READY_TIME_SECONDS)
     {
         // we need to make sure we waited at least 2 minutes since command was sent to the drive before pinging it with
@@ -1741,6 +1744,7 @@ static eReturnValues start_IDD_Operation(const tDevice* M_NONNULL device,
         // both captive/foreground and offline/background modes due to differences between some drive firmwares.
         delay_Seconds(IDD_READY_TIME_SECONDS - commandTimeSeconds);
     }
+    os_Restore_Idle_Power(device);
     os_Unlock_Device(device);
     return ret;
 }
@@ -1832,6 +1836,9 @@ OPENSEA_OPERATIONS_API eReturnValues run_IDD(const tDevice* M_NONNULL device,
                 {
                     status            = 0xF;     // assume that the operation is in progress until it isn't anymore
                     eReturnValues ret = SUCCESS; // for use in the loop below...assume that we are successful
+                    // keep the USB bus from entering idle power mode during the progress waits; failures
+                    // are not fatal. same pattern as poll_DST_Progress
+                    os_Disable_Idle_Power(device);
                     while (status > 0x08 && ret == SUCCESS)
                     {
                         ret = get_IDD_Status(device, &status);
@@ -1842,6 +1849,7 @@ OPENSEA_OPERATIONS_API eReturnValues run_IDD(const tDevice* M_NONNULL device,
                         }
                         delay_Seconds(5); // 5 second delay between progress checks
                     }
+                    os_Restore_Idle_Power(device);
                     print_str("\n\n");
                     if (status == 0 && ret == SUCCESS)
                     {
