@@ -395,10 +395,13 @@ OPENSEA_OPERATIONS_API eReturnValues writesame(const tDevice* M_NONNULL device,
 {
     eReturnValues ret               = UNKNOWN;
     uint64_t      maxWriteSameRange = UINT64_C(0);
+    // Overflow-safe range end: a user start+count near UINT64_MAX must never wrap back to a small LBA.
+    bool          rangeDoesntOverflow    = (startingLba > UINT64_MAX - numberOfLogicalBlocks);
+    uint64_t      rangeEnd               = rangeDoesntOverflow ? UINT64_MAX : (startingLba + numberOfLogicalBlocks);
+    bool          coversWholeDrive       = (rangeEnd == (return_Device_MaxLba(device) + UINT64_C(1)));
     // first check if the device supports the write same command
     if (is_Write_Same_Supported(device, startingLba, numberOfLogicalBlocks, &maxWriteSameRange) &&
-        (maxWriteSameRange >= numberOfLogicalBlocks || maxWriteSameRange == 0 ||
-         (startingLba + numberOfLogicalBlocks) == (return_Device_MaxLba(device) + UINT64_C(1))))
+        (maxWriteSameRange >= numberOfLogicalBlocks || maxWriteSameRange == 0 || coversWholeDrive))
     {
         uint32_t zeroPatternBufLen = UINT32_C(0);
         uint8_t* zeroPatternBuf    = M_NULLPTR;
@@ -415,12 +418,14 @@ OPENSEA_OPERATIONS_API eReturnValues writesame(const tDevice* M_NONNULL device,
                                                                      get_Device_IO_Minimum_Alignment(device)));
                 if (zeroPatternBuf == M_NULLPTR)
                 {
+                    // Without the zero sector there is no valid data source for write same; bail instead of
+                    // sending the command with no data at all
                     perror("Error allocating logical sector sized buffer for zero pattern\n");
+                    return MEMORY_FAILURE;
                 }
             }
-            if ((startingLba + numberOfLogicalBlocks) ==
-                (return_Device_MaxLba(device) + UINT64_C(1))) // adding 1 since a FULL write same should be every
-                                                              // sector including the maxLBA due to zero indexing.
+            if (coversWholeDrive) // adding 1 since a FULL write same should be every
+                                  // sector including the maxLBA due to zero indexing.
             {
                 // in this case, erasing the whole drive is requested. To do this on SAS/SCSI, set the range to zero.
                 // NOTE: This *might* not work, but it's not super straight forward to check this. - TJE
@@ -474,6 +479,9 @@ OPENSEA_OPERATIONS_API eReturnValues writesame(const tDevice* M_NONNULL device,
                 print_Time_To_Screen(M_NULLPTR, M_NULLPTR, M_NULLPTR, &minutes, &seconds);
                 print_str("\n");
             }
+            // keep the USB bus from entering idle power mode during the progress waits; failures are
+            // not fatal. same pattern as poll_DST_Progress
+            os_Disable_Idle_Power(device);
             delay_Seconds(1); // delay one second before we start polling to let the drive get started
             while (writeSameInProgress)
             {
@@ -500,6 +508,7 @@ OPENSEA_OPERATIONS_API eReturnValues writesame(const tDevice* M_NONNULL device,
                 }
                 delay_Seconds(delayTime);
             }
+            os_Restore_Idle_Power(device);
         }
         os_Unlock_Device(device);
         safe_free_aligned(&zeroPatternBuf);
