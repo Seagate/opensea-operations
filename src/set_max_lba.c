@@ -160,9 +160,10 @@ OPENSEA_OPERATIONS_API eReturnValues ata_Set_Max_LBA_2(const tDevice* M_NONNULL 
         {
             newMaxLBA = nativeMaxLBA;
         }
-        if ((reset && (newMaxLBA - 1) == return_Device_MaxLba(device)) ||
-            (newMaxLBA ==
-             return_Device_MaxLba(device))) // The -1 is due to how maxlba is read and saved in the tDevice struct.
+        // get_Native_Max_LBA returns the maximum LBA (last addressable block, matching the LBA field
+        // semantics of READ NATIVE MAX ADDRESS / GET NATIVE MAX ADDRESS EXT and IDENTIFY max words after
+        // the -1 normalization in drive_info), so compare directly against return_Device_MaxLba.
+        if (newMaxLBA == return_Device_MaxLba(device))
         {
             // already at maxLBA. Do not make a change.
             // Both HPA and AMAC will require a power cycle between calls to setting the maxLBA, so no need to use that
@@ -302,8 +303,9 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues restore_Max_LBA_For_Erase(con
         eReturnValues readnativemaxret = ata_Get_Native_Max_LBA(device, &hpaamacMax);
 
         // First compare read native max to current max
-        if (readnativemaxret == SUCCESS &&
-            ((hpaamacMax - UINT64_C(1)) > currentMaxLBA)) // minus 1 is due to how tDevice saves maxLBA as a SCSI value
+        // hpaamacMax (GET NATIVE MAX ADDRESS EXT / READ NATIVE MAX ADDRESS) is the maximum LBA settable in the
+        // LBA field (last addressable block, same SCSI meaning as currentMaxLBA), so no -1 adjustment is needed.
+        if (readnativemaxret == SUCCESS && (hpaamacMax > currentMaxLBA))
         {
             ret = ata_Set_Max_LBA(device, 0, true);
             if (ret != SUCCESS && hpaSecurityEnabled)
@@ -320,16 +322,17 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues restore_Max_LBA_For_Erase(con
             }
             else if (ret == SUCCESS)
             {
-                currentMaxLBA = hpaamacMax - 1;
+                currentMaxLBA = hpaamacMax;
             }
             if (ret == SUCCESS && is_DCO_Supported(device, M_NULLPTR))
             {
                 // check if DCO max is higher or not.
+                // dcoIDData.maxLBA (DCO identify record, "Maximum LBA") is the highest LBA accepted (last
+                // addressable block), same meaning as currentMaxLBA, so no -1 adjustment is needed.
                 eReturnValues dcoret = dco_Identify(device, &dcoIDData);
                 if (SUCCESS == dcoret)
                 {
-                    if ((dcoIDData.maxLBA - UINT64_C(1)) > currentMaxLBA ||
-                        ((dcoIDData.maxLBA - UINT64_C(1)) > hpaamacMax))
+                    if ((dcoIDData.maxLBA > currentMaxLBA) || (dcoIDData.maxLBA > hpaamacMax))
                     {
                         ret = dco_Restore(device);
                         if (ret != SUCCESS)
@@ -355,7 +358,7 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues restore_Max_LBA_For_Erase(con
             eReturnValues dcoret = dco_Identify(device, &dcoIDData);
             if (SUCCESS == dcoret)
             {
-                if ((dcoIDData.maxLBA - UINT64_C(1)) > currentMaxLBA || ((dcoIDData.maxLBA - UINT64_C(1)) > hpaamacMax))
+                if ((dcoIDData.maxLBA > currentMaxLBA) || (dcoIDData.maxLBA > hpaamacMax))
                 {
                     ret = dco_Restore(device);
                 }
@@ -370,7 +373,7 @@ M_PARAM_RO(1) OPENSEA_OPERATIONS_API eReturnValues restore_Max_LBA_For_Erase(con
                 return dcoret;
             }
         }
-        else if (readnativemaxret == SUCCESS && ((hpaamacMax - UINT64_C(1)) == currentMaxLBA))
+        else if (readnativemaxret == SUCCESS && (hpaamacMax == currentMaxLBA))
         {
             ret = SUCCESS;
         }
