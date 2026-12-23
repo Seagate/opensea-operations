@@ -10974,7 +10974,7 @@ static void get_Command_Info(uint8_t  commandOpCode,
                                           // this command
             {
                 // remove and truncate command
-                uint32_t elementIdentifier = M_WordsTo4ByteValue(features, count);
+                uint32_t elementIdentifier = words_To_Uint32(features, count);
                 if (lba > 0)
                 {
                     snprintfres = snprintf_err_handle(commandInfo, ATA_COMMAND_INFO_MAX_LENGTH,
