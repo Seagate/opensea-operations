@@ -10042,7 +10042,7 @@ static eReturnValues print_ATA_DeviceStatistics(const tDevice* M_NONNULL      de
                               M_NULLPTR);
         print_Count_Statistic(deviceStats->sataStatistics.maximumImplicitlyOpenZones, "Maximum Implicitly Open Zones",
                               M_NULLPTR);
-        print_Count_Statistic(deviceStats->sataStatistics.minimumEmptyZones, "Minumum Empty Zones", M_NULLPTR);
+        print_Count_Statistic(deviceStats->sataStatistics.minimumEmptyZones, "Minimum Empty Zones", M_NULLPTR);
         print_Count_Statistic(deviceStats->sataStatistics.maximumNonSequentialZones, "Maximum Non-sequential Zones",
                               M_NULLPTR);
         print_Count_Statistic(deviceStats->sataStatistics.zonesEmptied, "Zones Emptied", M_NULLPTR);
@@ -10500,7 +10500,7 @@ static eReturnValues print_SCSI_DeviceStatistics(M_ATTR_UNUSED const tDevice* M_
                               "Weighted Number Of Read Command Processing Plus Write Command Processing", M_NULLPTR);
         print_Count_Statistic(deviceStats->sasStatistics.idleTimeIntervals, "Idle Time Intervals", M_NULLPTR);
         print_SCSI_Time_Interval_Statistic(deviceStats->sasStatistics.timeIntervalDescriptor,
-                                           "Time Interval Desriptor");
+                                           "Time Interval Descriptor");
         print_Count_Statistic(deviceStats->sasStatistics.numberOfReadFUACommands, "Number Of Read FUA Commands",
                               M_NULLPTR);
         print_Count_Statistic(deviceStats->sasStatistics.numberOfWriteFUACommands, "Number Of Write FUA Commands",
@@ -10542,7 +10542,7 @@ static eReturnValues print_SCSI_DeviceStatistics(M_ATTR_UNUSED const tDevice* M_
                               M_NULLPTR);
         print_Count_Statistic(deviceStats->sasStatistics.maximumImplicitlyOpenZones, "Maximum Implicitly Open Zones",
                               M_NULLPTR);
-        print_Count_Statistic(deviceStats->sasStatistics.minimumEmptyZones, "Minumum Empty Zones", M_NULLPTR);
+        print_Count_Statistic(deviceStats->sasStatistics.minimumEmptyZones, "Minimum Empty Zones", M_NULLPTR);
         print_Count_Statistic(deviceStats->sasStatistics.maximumNonSequentialZones, "Maximum Non-sequential Zones",
                               M_NULLPTR);
         print_Count_Statistic(deviceStats->sasStatistics.zonesEmptied, "Zones Emptied", M_NULLPTR);
