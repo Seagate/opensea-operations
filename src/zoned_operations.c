@@ -179,6 +179,13 @@ OPENSEA_OPERATIONS_API eReturnValues get_Zone_Descriptors(const tDevice* M_NONNU
             }
         }
         // now that we are here, go to the last zone and get the LBA and length to figure out what to request next.
+        if (zoneIter == UINT32_C(0))
+        {
+            // the drive returned no zones for this pull (past the end of the zone list), so there is
+            // nothing to advance from. Without this guard, `zoneIter - 1` wraps to 0xFFFFFFFF and
+            // reads outside the caller's zone descriptor array.
+            break;
+        }
         nextZoneLBA = zoneDescriptors[zoneIter - 1].zoneStartingLBA +
                       zoneDescriptors[zoneIter - 1].zoneLength; // plus 1 to go into the next zone.
         if (nextZoneLBA > zoneMaxLBA)
