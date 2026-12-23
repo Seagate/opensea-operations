@@ -106,8 +106,8 @@ static eReturnValues convert_LBA_Reassign_List_To_LongLBA(uint8_t* M_NONNULL* M_
 
 // Adds an LBA to the reassign list buffer
 // First detects how many LBAs are in it, then adds the new one to the list in the correct place since they must be in
-// order.
-// TODO: Handle case where current list is 32bit LBAs and adding a 64bit LBA to it so longLBA mode is changed.
+// order. If the list is in short-LBA mode and a 64-bit LBA is passed in, the list is converted to long-LBA mode
+// first.
 M_NONNULL_PARAM_LIST(1, 2)
 M_PARAM_RW(1)
 M_PARAM_RW(2)
@@ -136,11 +136,17 @@ static eReturnValues update_LBA_Reassign_List(uint8_t* M_NONNULL* M_NULLABLE rea
             return ret;
         }
         *longLBA = true;
+        // the list entries are now 8 bytes wide; the scan stride must match.
+        increment = REASSIGN_BLOCKS_LONG_LBA_LENGTH;
     }
     for (uint32_t offset = REASSIGN_BLOCKS_LIST_HEADER_LENGTH;; offset += increment)
     {
         uint64_t currentLBA = UINT64_C(0);
-        if (offset > *listLength)
+        // Grow before the read at [offset, offset + increment) can run past the tracked length, and
+        // (for inserts) before the shift can push the payload one full entry past the tracked length.
+        if (C_CAST(uint32_t, offset) + increment > *listLength ||
+            (operation == REASSIGN_LBA_ADD_TO_LIST &&
+             C_CAST(uint32_t, currentListLength) + REASSIGN_BLOCKS_LIST_HEADER_LENGTH + increment > *listLength))
         {
             uint32_t fullListLength = *listLength;
             // reallocate the list for more memory
@@ -222,6 +228,11 @@ static eReturnValues update_LBA_Reassign_List(uint8_t* M_NONNULL* M_NULLABLE rea
         }
         else if (operation == REASSIGN_LBA_REMOVE_ALL_BEFORE_LBA_VALUE)
         {
+            // end of the list; anything past this is uncommitted slack, not entries.
+            if (offset >= currentListLength + REASSIGN_BLOCKS_LIST_HEADER_LENGTH)
+            {
+                break;
+            }
             if (lba > currentLBA)
             {
                 // need to remove this LBA from the list (shift existing list to overwrite this, then zero out end)
@@ -232,13 +243,18 @@ static eReturnValues update_LBA_Reassign_List(uint8_t* M_NONNULL* M_NULLABLE rea
                     {
                         perror("Error moving reassign list entries to remove LBA(s).");
                     }
-                // zero out the end of the list that was just moved up
-                if (0 != safe_memset(&(*reassignList)[*listLength - increment], increment, 0, increment))
+                // zero out the last entry of the payload, now vacant after the shift up
+                // (the tracked allocation can be larger than the list itself).
+                if (0 != safe_memset(&(*reassignList)[currentListLength + REASSIGN_BLOCKS_LIST_HEADER_LENGTH -
+                                            increment],
+                                 increment, 0, increment))
                     M_UNLIKELY
                     {
                         perror("Error zeroing out end of reassign list after removing LBA(s).");
                     }
                 currentListLength -= increment;
+                // the next entry shifted down into this slot, so re-examine the same offset.
+                offset -= increment;
                 continue; // go to next entry in the list and figure out if it needs removing or not.
             }
             else
@@ -310,11 +326,22 @@ eReturnValues reallocate_LBAs(const tDevice* M_NONNULL device, ptrErrorLBA M_NON
             break;
         }
     }
-    uint32_t reassignListLength =
-        (C_CAST(uint32_t, logicalPerPhysical) * C_CAST(uint32_t, increment)) + REASSIGN_BLOCKS_LIST_HEADER_LENGTH;
-    uint32_t dataSize = get_Device_BlockSize(device) * logicalPerPhysical;
-    uint8_t* dataBuf  = M_REINTERPRET_CAST(
-        uint8_t*, safe_calloc_aligned(dataSize, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
+    // Size the list buffer for EVERY LBA being reallocated up front. update_LBA_Reassign_List's in-place
+    // realloc branch zeroes from the previously tracked length, which lags the actually written payload by
+    // one entry, so relying on on-demand growth corrupts recently added LBAs.
+    uint64_t totalListLength =
+        (C_CAST(uint64_t, logicalPerPhysical) * C_CAST(uint64_t, increment) * C_CAST(uint64_t, lbaListLength)) +
+        REASSIGN_BLOCKS_LIST_HEADER_LENGTH;
+    if (totalListLength > UINT32_MAX)
+    {
+        return MEMORY_FAILURE;
+    }
+    uint32_t reassignListLength = C_CAST(uint32_t, totalListLength);
+    // The buffer is only used as the reassign list buffer, so it must cover the full pre-sized list,
+    // not just one physical sector's worth (keep the block size based size as a floor).
+    uint32_t allocSize = M_Max(get_Device_BlockSize(device) * logicalPerPhysical, reassignListLength);
+    uint8_t* dataBuf   = M_REINTERPRET_CAST(
+        uint8_t*, safe_calloc_aligned(allocSize, sizeof(uint8_t), get_Device_IO_Minimum_Alignment(device)));
     if (dataBuf == M_NULLPTR)
     {
         return MEMORY_FAILURE;
@@ -343,8 +370,7 @@ eReturnValues reallocate_LBAs(const tDevice* M_NONNULL device, ptrErrorLBA M_NON
         {
             longList = true;
         }
-        // always using short list since we are doing single reallocations at a time...not using enough data
-        // to need a long list.
+        // A long list (32-bit length in the header) is only needed once the list payload exceeds 16 bits.
         ret = scsi_Reassign_Blocks(device, longLBA, longList, reassignListLength, dataBuf);
         // Need to check and make sure that we didn't get a check condition
         if (is_Invalid_Opcode(device->drive_info.lastCommandSenseData, SPC3_SENSE_LEN))
@@ -426,9 +452,14 @@ eReturnValues reallocate_LBAs(const tDevice* M_NONNULL device, ptrErrorLBA M_NON
                     // if valid, add it to the list and reissue the command
                     if (is_Valid_Reassign_LBA(informationLba, return_Device_MaxLba(device), senseFields.fixedFormat))
                     {
-                        update_LBA_Reassign_List(&dataBuf, &reassignListLength, get_Device_IO_Minimum_Alignment(device),
-                                                 informationLba, REASSIGN_LBA_ADD_TO_LIST, &longLBA,
-                                                 logicalPerPhysical);
+                        ret = update_LBA_Reassign_List(
+                            &dataBuf, &reassignListLength, get_Device_IO_Minimum_Alignment(device), informationLba,
+                            REASSIGN_LBA_ADD_TO_LIST, &longLBA, logicalPerPhysical);
+                        if (ret != SUCCESS)
+                        {
+                            safe_free_aligned(&dataBuf);
+                            return ret;
+                        }
                     }
                     else
                     {
