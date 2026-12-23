@@ -3073,7 +3073,7 @@ static void print_Stat_If_Supported_And_Valid_2Qwords_To_UINT64_Hex(const char* 
     if (firstqword != M_NULLPTR)
     {
         uint64_t finalData =
-            M_DWordsTo8ByteValue(w_swap_32(M_DoubleWord0(firstqword[0])), w_swap_32(M_DoubleWord0(firstqword[1])));
+            dwords_To_Uint64(w_swap_32(M_DoubleWord0(firstqword[0])), w_swap_32(M_DoubleWord0(firstqword[1])));
         print_Statistic_Name(statisticname);
         printf("\t\t%016" PRIX64 "\n", finalData);
     }

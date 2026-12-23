@@ -3619,16 +3619,16 @@ OPENSEA_OPERATIONS_API eReturnValues get_Write_Read_Verify_Info(const tDevice* M
                      is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word210))))
                 {
                     info->wrv3sectorCount =
-                        M_WordsTo4ByteValue(le16_to_host(device->drive_info.IdentifyData.ata.Word211),
-                                            device->drive_info.IdentifyData.ata.Word210);
+                        words_To_Uint32(le16_to_host(device->drive_info.IdentifyData.ata.Word211),
+                                            le16_to_host(device->drive_info.IdentifyData.ata.Word210));
                 }
                 if (info->currentWRVMode == ATA_WRV_MODE_VENDOR &&
-                    (is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word213)) &&
-                     is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word212))))
+                    (is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word212)) &&
+                     is_ATA_Identify_Word_Valid(le16_to_host(device->drive_info.IdentifyData.ata.Word213))))
                 {
                     info->wrv2sectorCount =
-                        M_WordsTo4ByteValue(le16_to_host(device->drive_info.IdentifyData.ata.Word213),
-                                            device->drive_info.IdentifyData.ata.Word212);
+                        words_To_Uint32(le16_to_host(device->drive_info.IdentifyData.ata.Word213),
+                                            le16_to_host(device->drive_info.IdentifyData.ata.Word212));
                 }
 
                 if (info->enabled)

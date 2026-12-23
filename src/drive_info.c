@@ -484,7 +484,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
             driveInfo->ataLegacyCHSInfo.numberOfCurrentLogicalSectorsPerTrack = M_Byte0(le16_to_host(wordPtr[56]));
             // words 57 & 58
             driveInfo->ataLegacyCHSInfo.currentCapacityInSectors =
-                M_WordsTo4ByteValue(le16_to_host(wordPtr[57]), le16_to_host(wordPtr[58]));
+                words_To_Uint32(le16_to_host(wordPtr[58]), le16_to_host(wordPtr[57]));
         }
     }
 
@@ -505,7 +505,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
                              is_ATA_Identify_Word_Valid(le16_to_host(wordPtr[61]))))
     {
         lbaModeSupported  = true; // workaround for some devices that may not have set the earlier LBA mode bit
-        driveInfo->maxLBA = M_WordsTo4ByteValue(le16_to_host(wordPtr[60]), le16_to_host(wordPtr[61]));
+        driveInfo->maxLBA = words_To_Uint32(le16_to_host(wordPtr[61]), le16_to_host(wordPtr[60]));
     }
 
     // interface speed: NOTE: for old drives, word 51 indicates highest supported  PIO mode 0-2 supported
@@ -1832,7 +1832,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
             is_ATA_Identify_Word_Valid(le16_to_host(wordPtr[102])) ||
             is_ATA_Identify_Word_Valid(le16_to_host(wordPtr[103])))
         {
-            driveInfo->maxLBA = M_WordsTo8ByteValue(le16_to_host(wordPtr[103]), le16_to_host(wordPtr[102]),
+            driveInfo->maxLBA = words_To_Uint64(le16_to_host(wordPtr[103]), le16_to_host(wordPtr[102]),
                                                     le16_to_host(wordPtr[101]), le16_to_host(wordPtr[100]));
         }
     }
@@ -1844,7 +1844,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
         // word 117 is only valid when word 106 bit 12 is set
         if ((le16_to_host(wordPtr[106]) & BIT12) == BIT12)
         {
-            driveInfo->logicalSectorSize = M_WordsTo4ByteValue(le16_to_host(wordPtr[117]), le16_to_host(wordPtr[118]));
+            driveInfo->logicalSectorSize = words_To_Uint32(le16_to_host(wordPtr[118]), le16_to_host(wordPtr[117]));
             driveInfo->logicalSectorSize *= 2; // convert to words to bytes
         }
         else // means that logical sector size is 512bytes
@@ -2079,7 +2079,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
     {
         // NV Cache Size logical blocks - needs testing against different drives to make sure the value is correct
         driveInfo->hybridNANDSize =
-            C_CAST(uint64_t, M_WordsTo4ByteValue(le16_to_host(wordPtr[215]), le16_to_host(wordPtr[216]))) *
+            C_CAST(uint64_t, words_To_Uint32(le16_to_host(wordPtr[216]), le16_to_host(wordPtr[215]))) *
             C_CAST(uint64_t, driveInfo->logicalSectorSize);
     }
     // rotation rate
@@ -2282,7 +2282,7 @@ static eReturnValues get_ATA_Drive_Info_From_Identify(ptrDriveInformationSAS_SAT
                                   is_ATA_Identify_Word_Valid(le16_to_host(wordPtr[232])) ||
                                   is_ATA_Identify_Word_Valid(le16_to_host(wordPtr[233]))))
     {
-        driveInfo->maxLBA = M_WordsTo8ByteValue(le16_to_host(wordPtr[233]), le16_to_host(wordPtr[232]),
+        driveInfo->maxLBA = words_To_Uint64(le16_to_host(wordPtr[233]), le16_to_host(wordPtr[232]),
                                                 le16_to_host(wordPtr[231]), le16_to_host(wordPtr[230]));
     }
 
